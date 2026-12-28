@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_REPO_ROOT, "src"))
 from datamanifest.datamanifest import _HashingWriter, _TRANSFER_CONFIG  # noqa: E402
 
 

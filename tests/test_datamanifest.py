@@ -2425,8 +2425,36 @@ def test_sync_http_external_md5_mismatch(mock_urlopen, cleandir):
     mock_urlopen.side_effect = [head_resp, get_resp]
 
     dm2 = DataManifest(manifest_path)
-    with pytest.raises(FileMismatchError, match="MD5 mismatch"):
+    # 16 vs 18 bytes: the size check runs before the md5 check
+    with pytest.raises(FileMismatchError, match="Size mismatch"):
         dm2.sync_record("test/mismatch.txt")
+    dm2.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_sync_http_external_size_mismatch(mock_urlopen, cleandir):
+    """Cold HTTP download with an unchanged ETag but extra bytes raises a size mismatch, leaves no temp."""
+    content = b"size check content"
+    mock_urlopen.return_value = _mock_http_response(content, etag='"same"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+    dm.add_external("test/size.txt", "https://example.com/size.txt")
+    cache_path = dm.get_local_cache_path("test/size.txt")
+    dm.close()
+    os.unlink(cache_path)
+
+    head_resp = MagicMock()
+    head_resp.headers = http.client.HTTPMessage()
+    head_resp.headers['ETag'] = '"same"'
+    head_resp.__enter__ = lambda s: s
+    head_resp.__exit__ = MagicMock(return_value=False)
+    mock_urlopen.side_effect = [head_resp, _mock_http_response(content + b"!", etag='"same"')]
+
+    dm2 = DataManifest(manifest_path)
+    with pytest.raises(FileMismatchError, match="Size mismatch"):
+        dm2.sync_record("test/size.txt")
+    assert not os.path.exists(cache_path)
+    assert not [f for f in os.listdir(os.path.dirname(cache_path)) if f.startswith(".dm-tmp-")]
     dm2.close()
 
 

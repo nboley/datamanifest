@@ -12,11 +12,12 @@ import logging
 import os
 import re
 import shutil
-from pathlib import Path
 import io
 import string
 import tempfile
+import uuid
 
+from boto3.s3.transfer import TransferConfig
 from tqdm import tqdm
 import urllib.request
 import urllib.error
@@ -31,6 +32,11 @@ from .config import (
 
 
 logger = logging.getLogger(__name__)
+
+# Cold downloads stream through _HashingWriter, which relies on the classic transfer client's
+# in-order writes; opt out of the CRT client.
+cfg = TransferConfig()
+cfg.preferred_transfer_client = "classic"
 
 
 def random_string(length):
@@ -171,7 +177,7 @@ def _http_download_with_retry(url, dest_dir=None, desc='download', retries=3):
 
             md5 = hashlib.md5()
             size = 0
-            tmp_fd, tmp_path = tempfile.mkstemp(dir=dest_dir)
+            tmp_fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dm-tmp-")
             try:
                 with os.fdopen(tmp_fd, 'wb') as tmp_fp:
                     with tqdm(total=total, unit='B', unit_scale=True,
@@ -224,21 +230,65 @@ def _download_http_to_file(url, local_cache_path, record, retries=3):
     meta = _http_download_with_retry(
         url, dest_dir=cache_dir, desc=os.path.basename(record.key), retries=retries
     )
-    tmp_path = meta["local_path"]
+    _install_verified_tmp(meta["local_path"], local_cache_path, record, meta["size"], meta["md5sum"], "HTTP")
+
+
+def _unlink_if_exists(path):
     try:
-        if record.md5sum and meta["md5sum"] != record.md5sum:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+class _HashingWriter:
+    """Write-only sink for download_fileobj. It has no seek/tell/seekable, so s3transfer
+    delivers bytes in order. Hashes only when compute_md5 is true."""
+
+    def __init__(self, fh, compute_md5):
+        self._fh = fh
+        self._md5 = hashlib.md5() if compute_md5 else None
+        self.bytes_written = 0
+
+    def write(self, data):
+        if self._md5 is not None:
+            self._md5.update(data)
+        self._fh.write(data)
+        self.bytes_written += len(data)
+        return len(data)
+
+    def hexdigest(self):
+        return self._md5.hexdigest() if self._md5 is not None else None
+
+
+def _install_verified_tmp(tmp_path, final_path, record, bytes_written, md5_hex, resource_kind):
+    """Check size (always) and md5 (when recorded) of a downloaded temp file, then chmod and
+    atomically rename it to final_path. The temp file is removed on any failure."""
+    try:
+        if bytes_written != record.size:
+            raise FileMismatchError(
+                f"Size mismatch for '{record.key}': expected {record.size} bytes, got {bytes_written}"
+            )
+        if record.md5sum and md5_hex != record.md5sum:
             raise FileMismatchError(
                 f"MD5 mismatch for '{record.key}': "
-                f"expected '{record.md5sum}', got '{meta['md5sum']}'. "
-                f"The upstream HTTP resource may have changed."
+                f"expected '{record.md5sum}', got '{md5_hex}'. "
+                f"The upstream {resource_kind} resource may have changed."
             )
-        os.rename(tmp_path, local_cache_path)
-        os.chmod(local_cache_path, DEFAULT_FILE_PERMISSIONS)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        os.chmod(tmp_path, DEFAULT_FILE_PERMISSIONS)
+        os.replace(tmp_path, final_path)
+    except BaseException:
+        _unlink_if_exists(tmp_path)
+        raise
+
+
+def _heal_dangling_symlink(local_path, local_cache_path):
+    """Atomically replace a dangling symlink at local_path with one pointing to local_cache_path."""
+    tmp_link = os.path.join(os.path.dirname(local_path), ".dm-tmp-" + uuid.uuid4().hex)
+    try:
+        os.symlink(local_cache_path, tmp_link)
+        os.replace(tmp_link, local_path)
+    except BaseException:
+        _unlink_if_exists(tmp_link)
         raise
 
 
@@ -544,33 +594,41 @@ class DataManifest:
                 version_id = record.s3_version_id
                 logger.info(f"Downloading '{remote_key}' (version: {version_id})")
                 remote_object = bucket.Object(remote_key)
-                if os.path.exists(local_cache_path):
-                    raise RuntimeError(
-                        f"local_cache_path '{local_cache_path}' already exists (this is unexpected)"
-                    )
+                # Each attempt streams into its own temp file, verifies size (and md5 when
+                # recorded), then renames into place, so concurrent fetchers never collide.
                 extra_args = {'VersionId': version_id} if version_id else {}
+                cache_dir = os.path.dirname(local_cache_path)
                 downloaded = False
                 for rr in range(retries):
+                    fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".dm-tmp-")
                     try:
-                        remote_object.download_file(
-                            str(local_cache_path),
-                            ExtraArgs=extra_args
+                        with os.fdopen(fd, "wb") as fh:
+                            sink = _HashingWriter(fh, compute_md5=bool(record.md5sum))
+                            remote_object.download_fileobj(sink, ExtraArgs=extra_args, Config=cfg)
+                        if sink.bytes_written > record.size and rr < retries - 1:
+                            _unlink_if_exists(tmp_path)
+                            logger.error(f"Overran expected size for '{remote_key}'; retrying (attempt {rr+1})...")
+                            continue
+                        _install_verified_tmp(
+                            tmp_path, local_cache_path, record, sink.bytes_written, sink.hexdigest(), "S3"
                         )
                         downloaded = True
                         break
                     except botocore.exceptions.ResponseStreamingError:
+                        _unlink_if_exists(tmp_path)
                         logger.error(
                             f"Error downloading '{remote_key}' to '{local_cache_path}'"
                             f"Retrying with retry number {rr+1} after a word from our sponsor..."
                         )
                         time.sleep(random.uniform(10, 60))
+                    except BaseException:
+                        _unlink_if_exists(tmp_path)
+                        raise
 
                 if not downloaded:
                     raise RuntimeError(
                         f"Failed to download '{remote_key}' after {retries} retries"
                     )
-                # set the permissions and group
-                os.chmod(local_cache_path, DEFAULT_FILE_PERMISSIONS)
             else:
                 raise ValueError(f"Unsupported scheme: {record.remote_uri.scheme}")
 
@@ -586,25 +644,43 @@ class DataManifest:
         logger.info(f"Linking {local_cache_path} to '{local_path}'.")
         if os.path.exists(local_path):
             # Check if local_cache_path is the same as local_path after following filesystem links
-            if Path(local_path).resolve().as_posix() != local_cache_path:
-                raise FileMismatchError(
-                    f"{local_path} points to {Path(local_path).resolve().as_posix()} instead "
-                    f"of {local_cache_path}"
-                )
+            resolved = os.path.realpath(local_path)
+            if resolved != os.path.realpath(local_cache_path):
+                raise FileMismatchError(f"{local_path} points to {resolved} instead of {local_cache_path}")
         else:
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            # remove the symlink if it already exists
             if os.path.islink(local_path):
-                old_local_cache_path = os.readlink(local_path)
-                if os.path.islink(old_local_cache_path):
+                # dangling link: heal it atomically, but only if it is still dangling
+                try:
+                    old_local_cache_path = os.readlink(local_path)
+                except FileNotFoundError:  # a racer removed it
+                    old_local_cache_path = None
+                if old_local_cache_path is not None and os.path.islink(old_local_cache_path):
                     raise RuntimeError(
                         f"Nested symlink detected at '{old_local_cache_path}' — "
                         "the data manifest should never create nested links"
                     )
-                if old_local_cache_path != local_cache_path:
-                    os.unlink(local_path)
-
-            os.symlink(local_cache_path, local_path)
+                if os.path.exists(local_path):
+                    # a racer made this link resolve since the exists() check above
+                    resolved = os.path.realpath(local_path)
+                    if resolved != os.path.realpath(local_cache_path):
+                        raise FileMismatchError(f"{local_path} points to {resolved} instead of {local_cache_path}")
+                else:
+                    _heal_dangling_symlink(local_path, local_cache_path)
+            else:
+                try:
+                    os.symlink(local_cache_path, local_path)
+                except FileExistsError:
+                    try:
+                        existing = os.readlink(local_path)
+                    except OSError:  # not a symlink, or a racer removed it
+                        raise FileMismatchError(
+                            f"{local_path} exists and is not a symlink to {local_cache_path}"
+                        )
+                    if not os.path.isabs(existing):
+                        existing = os.path.join(os.path.dirname(local_path), existing)
+                    if os.path.realpath(existing) != os.path.realpath(local_cache_path):
+                        raise FileMismatchError(f"{local_path} points to {existing} instead of {local_cache_path}")
 
     @staticmethod
     def _build_datastore_suffix(key, file_hash):

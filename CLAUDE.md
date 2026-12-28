@@ -22,12 +22,17 @@ src/datamanifest/
   main.py              # CLI entry point (`dm` command) and subcommand dispatch
   _logging.py          # Custom logging setup, FileDescriptorLogger utility
 tests/
-  test_datamanifest.py # Integration tests and unit tests for parsing/validation.
-                       #   WARNING: tests use S3_TEST_BUCKET = "karius-biomarker-data-assets",
-                       #   which is the live production assets bucket (~0.28 TB of real
-                       #   reference data). Tests create and delete temporary objects keyed
-                       #   by git hash + random string, but `pytest --verbose .` touches
-                       #   production infrastructure — there is no dedicated test bucket.
+  s3_helpers.py        # S3_TEST_BUCKET, run-scoped RUN_PREFIX, guarded purge helpers (refuse any
+                       #   prefix outside RUN_PREFIX), mark_s3_touched()
+  conftest.py          # Session-finish hook: purge every version/delete marker under RUN_PREFIX,
+                       #   re-list, fail the run if anything remains
+  test_datamanifest.py # Integration tests and unit tests for parsing/validation, R1/R3/R6/R7, batch(),
+                       #   rollbacks. WARNING: S3_TEST_BUCKET = "karius-biomarker-data-assets" is the
+                       #   live production assets bucket (~0.28 TB of real reference data); there is
+                       #   no dedicated test bucket. All test objects live under RUN_PREFIX.
+  test_cold_download.py       # Streaming size/md5 checks, overrun retry, multi-process and
+                              #   thread races on the cache and checkout symlinks
+  test_prefix_sync.py         # find_prefix/sync_prefix/sync_glob, sync(keys=...) (no S3)
   test_conflict_detection.py  # Tests for concurrent-writer conflict detection
   test_parallel_sync.py       # Tests for parallel sync
   data/
@@ -57,7 +62,7 @@ Each manifest consists of two files:
   - **Constructor:** `DataManifest(manifest_fname, *, checkout_prefix=None, local_cache_prefix=None)`. Both keywords → normalized/validated via `_init_checkout_prefix`/`_init_local_cache` and `.local_config` is not read (works for read-only manifests). Exactly one → `ValueError`. Neither → reads `.local_config` as before. No env/tmp fallback, unlike `checkout()`.
   - **Cold downloads are verified while streaming** (`_HashingWriter` → `.dm-tmp-*` temp → `_install_verified_tmp`): size always, md5 when recorded, regardless of `fast`. `fast` only skips the md5 of already-cached files.
 - **`DataManifestWriter(DataManifest)`** — read-write: `add`, `update`, `delete` files (uploads to S3); `add_external(key, uri=None, notes="", *, s3_uri=None)` for referencing existing S3, HTTP, or HTTPS resources without re-uploading (unknown keywords → `TypeError`; `s3_uri=` is deprecated). Rewrites manifest TSV on each mutation with conflict detection (backup, compare, `.CONFLICT` file on concurrent-writer collision). Context manager. Accepts the same constructor keywords but still opens the manifest `"r+"`.
-  - **`batch()`** context manager: `_save_to_disk` defers while `_batch_depth > 0` (sets `_batch_dirty`); the outermost exit saves once in `finally`, also on exception. Safe only because `_add_or_update` and `add_external`'s HTTP branch roll back `_data` (`except BaseException`) on failure; the rollback never wraps `_save_to_disk()` itself (a CONFLICT there means the content is already on disk).
+  - **`batch()`** context manager: `_save_to_disk` defers while `_batch_depth > 0` (sets `_batch_dirty`); the outermost exit saves once in `finally`, also on exception. `_batch_dirty` clears only after a successful save. Safe only because `_add_or_update` and `add_external`'s HTTP branch roll back `_data` (`except BaseException`) on failure; the rollback never wraps `_save_to_disk()` itself (a CONFLICT there means the content is already on disk).
 - **Exports:** `datamanifest` exports `DataManifest`, `DataManifestWriter` and all 8 exception classes (`test_all_exceptions_exported` guards this).
 - **Concurrency:** no file locks anywhere. Cache files and healed checkout symlinks are installed atomically from `.dm-tmp-*` temps next to the final path; a crash can leave one in the cache or checkout tree. Racing symlink creators with the same target all succeed; a different resolving target raises `FileMismatchError`. `_save_lock` is a `threading.Lock` for in-process saves only.
 - **`RemotePath`** — dataclass for remote URIs. Supports `s3`, `http`, and `https` schemes, with optional `versionId` query parameter (for S3).

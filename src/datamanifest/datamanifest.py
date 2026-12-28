@@ -1460,6 +1460,7 @@ class DataManifestWriter(DataManifest):
                 self._batch_dirty = True
                 return
             self._save_to_disk_unlocked()
+            self._batch_dirty = False
 
     @contextlib.contextmanager
     def batch(self):

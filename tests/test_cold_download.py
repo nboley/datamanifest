@@ -10,6 +10,7 @@ import hashlib
 import multiprocessing
 import os
 import shutil
+import stat
 import tempfile
 import threading
 from unittest.mock import patch
@@ -22,6 +23,7 @@ import pytest
 from datamanifest.datamanifest import (
     DataManifest,
     DataManifestWriter,
+    DEFAULT_FILE_PERMISSIONS,
     FileMismatchError,
     _HashingWriter,
     _check_s3_versioning_enabled,
@@ -101,7 +103,7 @@ def _assert_cold_failed(dm, key):
 
 # --- R4 ---------------------------------------------------------------------
 
-def test_cold_s3_added_md5_verified_with_ranged_gets(fresh):
+def test_cold_s3_large_download_ranged_and_in_order(fresh):
     record = fresh.get("big.bin", validate=False)
     assert record.md5sum
     ranges = []
@@ -117,8 +119,10 @@ def test_cold_s3_added_md5_verified_with_ranged_gets(fresh):
     finally:
         session.events.unregister("before-parameter-build.s3.GetObject", count_get)
     assert len(ranges) >= 2, ranges
-    assert _md5(fresh.get_local_cache_path("big.bin")) == record.md5sum
+    cache_path = fresh.get_local_cache_path("big.bin")
+    assert _md5(cache_path) == record.md5sum
     assert _tmp_files(fresh.local_cache_prefix) == []
+    assert stat.S_IMODE(os.stat(cache_path).st_mode) == DEFAULT_FILE_PERMISSIONS
 
 
 def test_cold_s3_corruption_raises(fresh):
@@ -133,6 +137,22 @@ def test_cold_s3_corruption_raises(fresh):
         with pytest.raises(FileMismatchError, match="MD5 mismatch"):
             fresh.sync_record("small.txt")
     _assert_cold_failed(fresh, "small.txt")
+
+
+def test_cold_s3_large_download_corruption_raises(fresh):
+    """Corruption on the ranged (>8 MiB) path: flipping one byte before the write raises
+    FileMismatchError, with no final file and no .dm-tmp-* left behind."""
+    original = _HashingWriter.write
+
+    def corrupt(self, data):
+        if self.bytes_written == 0:
+            data = bytes([data[0] ^ 0xFF]) + bytes(data[1:])
+        return original(self, data)
+
+    with patch.object(_HashingWriter, "write", corrupt):
+        with pytest.raises(FileMismatchError, match="MD5 mismatch"):
+            fresh.sync_record("big.bin")
+    _assert_cold_failed(fresh, "big.bin")
 
 
 @pytest.mark.parametrize("fast", [False, True])
@@ -160,8 +180,10 @@ def test_cold_s3_overrun_retried(fresh):
         calls.append(1)
         Fileobj.write(SMALL_CONTENT + (b"X" * 5 if len(calls) == 1 else b""))
 
-    with patch.object(boto3.s3.inject, "object_download_fileobj", fake):
+    with patch.object(boto3.s3.inject, "object_download_fileobj", fake), \
+            patch("datamanifest.datamanifest.time.sleep") as mock_sleep:
         fresh.sync_record("small.txt")
+    mock_sleep.assert_not_called()
     assert len(calls) == 2
     with open(fresh.get_local_cache_path("small.txt"), "rb") as fp:
         assert fp.read() == SMALL_CONTENT
@@ -169,12 +191,18 @@ def test_cold_s3_overrun_retried(fresh):
 
 
 def test_cold_s3_overrun_on_final_attempt_raises(fresh):
+    calls = []
+
     def fake(self, Fileobj, ExtraArgs=None, Callback=None, Config=None):
+        calls.append(1)
         Fileobj.write(SMALL_CONTENT + b"X")
 
-    with patch.object(boto3.s3.inject, "object_download_fileobj", fake):
+    with patch.object(boto3.s3.inject, "object_download_fileobj", fake), \
+            patch("datamanifest.datamanifest.time.sleep") as mock_sleep:
         with pytest.raises(FileMismatchError, match="Size mismatch"):
             fresh.sync_record("small.txt")
+    mock_sleep.assert_not_called()
+    assert len(calls) == 3
     _assert_cold_failed(fresh, "small.txt")
 
 
@@ -193,6 +221,25 @@ def test_cold_s3_streaming_error_retry_leaves_no_tmp(fresh):
         fresh.sync_record("small.txt")
     assert len(calls) == 2
     with open(fresh.get_local_cache_path("small.txt"), "rb") as fp:
+        assert fp.read() == SMALL_CONTENT
+    assert _tmp_files(fresh.local_cache_prefix) == []
+
+
+def test_cold_s3_no_already_exists_error_when_racer_already_installed(fresh):
+    """Regression for the removed check at the top of the cold branch (R5): a racer that
+    already installed the correct file at the final cache path before our download even
+    starts streaming no longer raises "already exists (this is unexpected)"."""
+    cache_path = fresh.get_local_cache_path("small.txt")
+
+    def fake(self, Fileobj, ExtraArgs=None, Callback=None, Config=None):
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(cache_path, "wb") as fp:
+            fp.write(SMALL_CONTENT)
+        Fileobj.write(SMALL_CONTENT)
+
+    with patch.object(boto3.s3.inject, "object_download_fileobj", fake):
+        fresh.sync_record("small.txt")
+    with open(cache_path, "rb") as fp:
         assert fp.read() == SMALL_CONTENT
     assert _tmp_files(fresh.local_cache_prefix) == []
 
@@ -333,6 +380,27 @@ def test_race_heal_dangling_different_targets(tmp_path):
     targets = {os.path.realpath(a.get_local_cache_path(KEY)), os.path.realpath(b.get_local_cache_path(KEY))}
     assert final in targets
     assert _tmp_files(co) == []
+
+
+def test_update_local_checkout_regular_file_race_raises_file_mismatch(tmp_path):
+    """A regular (non-symlink) file created at the checkout path between the exists()
+    check and os.symlink() raises FileMismatchError with "exists and is not a symlink"
+    (the FileExistsError + readlink-OSError path). Constructed deterministically: the
+    patched os.symlink simulates the racer by dropping a plain file, then raising."""
+    co = str(tmp_path / "co")
+    dm = _manifest(str(tmp_path), co, str(tmp_path / "cache"))
+    link = dm._data[KEY].path
+
+    def racing_symlink(src, dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "w") as fp:
+            fp.write("not a symlink")
+        raise FileExistsError(dst)
+
+    with patch("datamanifest.datamanifest.os.symlink", side_effect=racing_symlink):
+        with pytest.raises(FileMismatchError, match="exists and is not a symlink"):
+            dm._update_local_checkout(KEY)
+    assert os.path.exists(link) and not os.path.islink(link)
 
 
 def test_symlinked_cache_prefix(tmp_path):

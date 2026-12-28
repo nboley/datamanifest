@@ -95,8 +95,8 @@ From a git worktree, put the worktree's source first on the path so the installe
 PYTHONPATH=src pytest tests/
 ```
 
-As of 2026-12-28 the suite is **201 passed, 1 skipped** in ~45 s (130 `test_datamanifest` +
-35 `test_prefix_sync` + 19 `test_conflict_detection` + 14 `test_cold_download` + 4 `test_parallel_sync`).
+As of 2026-12-28 the suite is **208 passed, 1 skipped** in ~36 s (134 `test_datamanifest` +
+35 `test_prefix_sync` + 19 `test_conflict_detection` + 17 `test_cold_download` + 4 `test_parallel_sync`).
 
 Tests require:
 - AWS credentials with access to the `karius-biomarker-data-assets` S3 bucket (**this is the live production assets bucket**, not a throwaway test bucket — tests create temporary S3 objects keyed by git hash + random string and clean them up, but failures or interruptions leave orphaned objects in production)

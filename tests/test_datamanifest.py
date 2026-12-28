@@ -2734,3 +2734,40 @@ def test_missing_local_config_hint_mentions_keywords(cleandir):
     manifest_path = _write_bare_manifest(cleandir)
     with pytest.raises(MissingLocalConfigError, match="pass checkout_prefix= and local_cache_prefix="):
         DataManifest(manifest_path)
+
+
+def test_init_closes_fp_on_prefix_error(cleandir):
+    """An InvalidPrefix raised while initializing checkout/cache prefixes must not leak self._fp."""
+    manifest_path = _write_bare_manifest(cleandir)
+    opened = []
+    real_open = open
+
+    def spy_open(path, *args, **kwargs):
+        fp = real_open(path, *args, **kwargs)
+        if path == manifest_path:
+            opened.append(fp)
+        return fp
+
+    with patch("datamanifest.datamanifest.open", side_effect=spy_open):
+        with pytest.raises(InvalidPrefix):
+            DataManifest(manifest_path, checkout_prefix="bad!prefix", local_cache_prefix="cache")
+
+    assert opened, "test did not observe the manifest being opened"
+    assert opened[0].closed, "self._fp was left open after __init__ raised"
+
+
+def test_writer_open_with_prefixes_add_file(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """DataManifestWriter accepts the R1 keyword prefixes, and add() uses them."""
+    checkout_prefix = os.path.join(cleandir2, "checkout")
+    local_cache_prefix = os.path.join(cleandir2, "cache")
+    test_file = os.path.join(cleandir2, "new_file.txt")
+    with open(test_file, "w") as f:
+        f.write("new file content")
+
+    with DataManifestWriter(
+        manifest_fname, checkout_prefix=checkout_prefix, local_cache_prefix=local_cache_prefix
+    ) as writer:
+        assert writer.checkout_prefix == checkout_prefix
+        assert writer.local_cache_prefix == local_cache_prefix
+        writer.add("new_file.txt", test_file)
+        assert os.path.exists(os.path.join(checkout_prefix, "new_file.txt"))

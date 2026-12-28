@@ -843,39 +843,43 @@ class DataManifest:
         self.fname = manifest_fname
         self._fp = open(manifest_fname, "r")
 
-        # read the header and extract any config values (currently only the remote datastore)
-        manifest_config, self.header, header_offset = self._load_header(
-            self._fp
-        )
-        # find the remote data store prefix. We use passed argument, data manifest config value, and environment
-        # variables in that order
-        remote_datastore_uri = manifest_config.get("REMOTE_DATA_MIRROR_URI")
-        if remote_datastore_uri is None:
-            raise ValueError(
-                "Must specify the remote_datastore_uri as a config option in the data manifest"
+        try:
+            # read the header and extract any config values (currently only the remote datastore)
+            manifest_config, self.header, header_offset = self._load_header(
+                self._fp
             )
-        self.remote_datastore_uri = RemotePath.from_uri(remote_datastore_uri)
+            # find the remote data store prefix. We use passed argument, data manifest config value, and
+            # environment variables in that order
+            remote_datastore_uri = manifest_config.get("REMOTE_DATA_MIRROR_URI")
+            if remote_datastore_uri is None:
+                raise ValueError(
+                    "Must specify the remote_datastore_uri as a config option in the data manifest"
+                )
+            self.remote_datastore_uri = RemotePath.from_uri(remote_datastore_uri)
 
-        self.local_cache_path_suffix = manifest_config["LOCAL_CACHE_PATH_SUFFIX"]
+            self.local_cache_path_suffix = manifest_config["LOCAL_CACHE_PATH_SUFFIX"]
 
-        if checkout_prefix is not None:
-            self.checkout_prefix = self._init_checkout_prefix(checkout_prefix)
-            self.local_cache_prefix = self._init_local_cache(local_cache_prefix, self.local_cache_path_suffix)
-        else:
-            # the local config file should be written by a call to checkout
-            local_config = self._read_local_config(manifest_fname)
-            try:
-                self.checkout_prefix = local_config['CHECKOUT_PREFIX']
-            except KeyError:
-                raise MissingLocalConfigError(f"CHECKOUT_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
+            if checkout_prefix is not None:
+                self.checkout_prefix = self._init_checkout_prefix(checkout_prefix)
+                self.local_cache_prefix = self._init_local_cache(local_cache_prefix, self.local_cache_path_suffix)
+            else:
+                # the local config file should be written by a call to checkout
+                local_config = self._read_local_config(manifest_fname)
+                try:
+                    self.checkout_prefix = local_config['CHECKOUT_PREFIX']
+                except KeyError:
+                    raise MissingLocalConfigError(f"CHECKOUT_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
 
-            try:
-                self.local_cache_prefix = local_config['LOCAL_CACHE_PREFIX']
-            except KeyError:
-                raise MissingLocalConfigError(f"LOCAL_CACHE_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
+                try:
+                    self.local_cache_prefix = local_config['LOCAL_CACHE_PREFIX']
+                except KeyError:
+                    raise MissingLocalConfigError(f"LOCAL_CACHE_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
 
-        self._etag_drift_keys = set()
-        self._data = self._read_records(header_offset)
+            self._etag_drift_keys = set()
+            self._data = self._read_records(header_offset)
+        except BaseException:
+            self._fp.close()
+            raise
 
 
     @staticmethod

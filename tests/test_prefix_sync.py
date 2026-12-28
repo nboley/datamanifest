@@ -137,6 +137,21 @@ class TestSyncKeys:
         assert mock_sync_record.call_count == 1
         dm.close()
 
+    def test_sync_keys_duplicates_dedupe_first_seen_order(self, tmpdir):
+        """keys=[b, a, b] dedupes to [b, a], preserving first-seen order.
+
+        max_workers=1 so the single worker thread processes the submitted
+        tasks in FIFO order, making the call order deterministic.
+        """
+        manifest_path = _create_test_manifest(tmpdir)
+        dm = DataManifest(manifest_path)
+        b, a = "beta/four.txt", "alpha/one.txt"
+        with patch.object(dm, 'sync_record') as mock_sync_record:
+            dm.sync(keys=[b, a, b], max_workers=1)
+        called_keys = [call.args[0] for call in mock_sync_record.call_args_list]
+        assert called_keys == [b, a]
+        dm.close()
+
     def test_sync_keys_unknown_key_raises(self, tmpdir):
         manifest_path = _create_test_manifest(tmpdir)
         dm = DataManifest(manifest_path)

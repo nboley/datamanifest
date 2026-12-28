@@ -64,7 +64,15 @@ def _purge_versions(bucket_name, prefix):
     version behind and adding a delete marker on top. That residue is
     invisible to `aws s3 ls` and grows without bound across runs.
     .object_versions covers versions and delete markers both.
+
+    Refuses any prefix outside RUN_PREFIX or any bucket other than
+    S3_TEST_BUCKET, since the bucket holds production data.
     """
+    if bucket_name != S3_TEST_BUCKET or not prefix.startswith(RUN_PREFIX):
+        raise ValueError(
+            f"Refusing to purge '{prefix}' in bucket '{bucket_name}': "
+            f"not under the run prefix '{RUN_PREFIX}' in '{S3_TEST_BUCKET}'"
+        )
     bucket = boto3.resource("s3").Bucket(bucket_name)
     bucket.object_versions.filter(Prefix=prefix).delete()
 
@@ -98,20 +106,27 @@ def purge_prefix(prefix):
         client.abort_multipart_upload(Bucket=S3_TEST_BUCKET, Key=upload["Key"], UploadId=upload["UploadId"])
 
 
+_multipart_access_denied_warned = False
+
+
 def _list_multipart_uploads(client, prefix):
     """Yield incomplete multipart uploads under prefix.
 
     Some test identities lack s3:ListBucketMultipartUploads. Then the uploads cannot be
     listed (or aborted), so warn instead of failing the run; the bucket's lifecycle rule,
-    if any, is the only cleanup for them.
+    if any, is the only cleanup for them. purge_prefix() and list_remaining() both call
+    this on the same prefix, so the warning is shown once per run, not twice.
     """
+    global _multipart_access_denied_warned
     try:
         for page in client.get_paginator("list_multipart_uploads").paginate(Bucket=S3_TEST_BUCKET, Prefix=prefix):
             yield from page.get("Uploads", [])
     except botocore.exceptions.ClientError as e:
         if e.response["Error"]["Code"] != "AccessDenied":
             raise
-        print(f"\nWARNING: cannot list multipart uploads under '{prefix}' (AccessDenied); not checked.")
+        if not _multipart_access_denied_warned:
+            _multipart_access_denied_warned = True
+            print(f"\nWARNING: cannot list multipart uploads under '{prefix}' (AccessDenied); not checked.")
 
 
 def list_remaining(prefix):

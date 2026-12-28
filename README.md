@@ -274,7 +274,8 @@ shared cache, including on NFS/EFS:
 - A crash (e.g. SIGKILL) can leave a `.dm-tmp-*` file behind in the cache or checkout tree. It is safe to delete
   when no sync is running.
 - Within one process, `DataManifestWriter` serializes manifest saves with a thread lock. Concurrent writers in
-  different processes are detected at save time: the losing writer gets a `.CONFLICT` file and a `RuntimeError`.
+  different processes are detected at save time: the writer that saves second still writes its version, moves
+  the other writer's version to a `.CONFLICT` file, and raises `RuntimeError`.
 
 One common use case for a shared cache is using docker containers. A shared physical cache can be mounted in multiple docker containers, and then files can be checked out very quickly without needing to actually download or copy data.
 

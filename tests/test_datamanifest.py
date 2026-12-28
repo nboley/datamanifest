@@ -2744,7 +2744,9 @@ def test_changelog_version_matches_pyproject():
     with open(os.path.join(root, "pyproject.toml")) as f:
         pyproject_version = re.search(r'^version = "([^"]+)"', f.read(), re.M).group(1)
     with open(os.path.join(root, "CHANGELOG.md")) as f:
-        changelog_version = re.search(r"^## \[([^\]]+)\]", f.read(), re.M).group(1)
+        match = re.search(r"^## \[(\d+\.\d+\.\d+)\]", f.read(), re.M)
+    assert match, "CHANGELOG.md has no '## [x.y.z]' heading"
+    changelog_version = match.group(1)
     assert changelog_version == pyproject_version
 
 
@@ -2878,6 +2880,36 @@ def test_batch_saves_on_exception(mock_urlopen, cleandir):
             assert spy.call_count == 1
     with DataManifest(manifest_path) as dm:
         assert "batch/f0.txt" in dm
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_save_failure_chains_original_exception(mock_urlopen, cleandir):
+    """A save failure in batch()'s finally escapes instead of the original exception,
+    with the original exception attached as its __context__."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", side_effect=OSError("save failed")):
+            with pytest.raises(OSError, match="save failed") as excinfo:
+                with dm.batch():
+                    _add_http_externals(dm, mock_urlopen, 1)
+                    raise ValueError("body")
+            assert isinstance(excinfo.value.__context__, ValueError)
+            assert str(excinfo.value.__context__) == "body"
+        assert dm._batch_depth == 0
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            dm.add_external("batch/after.txt", "https://example.com/after.txt")
+            assert spy.call_count == 1
+
+
+def test_batch_exception_before_mutation_does_not_save(cleandir):
+    """A raise inside batch() with no prior mutation must not trigger a save."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with pytest.raises(RuntimeError, match="x"):
+                with dm.batch():
+                    raise RuntimeError("x")
+            assert spy.call_count == 0
 
 
 @patch("datamanifest.datamanifest.urllib.request.urlopen")

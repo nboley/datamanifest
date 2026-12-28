@@ -95,7 +95,7 @@ From a git worktree, put the worktree's source first on the path so the installe
 PYTHONPATH=src pytest tests/
 ```
 
-As of 2026-12-28 the suite is **198 passed, 1 skipped** in ~40 s (127 `test_datamanifest` +
+As of 2026-12-28 the suite is **200 passed, 1 skipped** in ~40 s (129 `test_datamanifest` +
 35 `test_prefix_sync` + 19 `test_conflict_detection` + 14 `test_cold_download` + 4 `test_parallel_sync`).
 
 Tests require:

@@ -201,7 +201,7 @@ def test_cold_s3_streaming_error_retry_leaves_no_tmp(fresh):
 
 def _cold_fetch_worker(manifest_path, co, cache, key, barrier):
     dm = DataManifest(manifest_path, checkout_prefix=co, local_cache_prefix=cache)
-    barrier.wait()
+    barrier.wait(timeout=120)
     dm.sync(keys=[key])
     dm.close()
 
@@ -219,8 +219,14 @@ def test_multiprocess_cold_fetch(s3_manifest, tmp_path):
     ]
     for p in procs:
         p.start()
-    for p in procs:
-        p.join(300)
+    try:
+        for p in procs:
+            p.join(300)
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join()
     assert [p.exitcode for p in procs] == [0] * 6
 
     dm = DataManifest(manifest_path, checkout_prefix=co, local_cache_prefix=cache)

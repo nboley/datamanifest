@@ -35,8 +35,8 @@ logger = logging.getLogger(__name__)
 
 # Cold downloads stream through _HashingWriter, which relies on the classic transfer client's
 # in-order writes; opt out of the CRT client.
-cfg = TransferConfig()
-cfg.preferred_transfer_client = "classic"
+_TRANSFER_CONFIG = TransferConfig()
+_TRANSFER_CONFIG.preferred_transfer_client = "classic"
 
 
 def random_string(length):
@@ -604,7 +604,7 @@ class DataManifest:
                     try:
                         with os.fdopen(fd, "wb") as fh:
                             sink = _HashingWriter(fh, compute_md5=bool(record.md5sum))
-                            remote_object.download_fileobj(sink, ExtraArgs=extra_args, Config=cfg)
+                            remote_object.download_fileobj(sink, ExtraArgs=extra_args, Config=_TRANSFER_CONFIG)
                         if sink.bytes_written > record.size and rr < retries - 1:
                             _unlink_if_exists(tmp_path)
                             logger.error(f"Overran expected size for '{remote_key}'; retrying (attempt {rr+1})...")

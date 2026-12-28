@@ -2432,6 +2432,43 @@ def test_sync_http_external_md5_mismatch(mock_urlopen, cleandir):
 
 
 @patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_sync_http_external_md5_mismatch_equal_length(mock_urlopen, cleandir):
+    """Equal-length content change: size check passes, md5 check raises FileMismatchError."""
+    original_content = b"original content"
+    changed_content = b"ORIGINAL content"
+    assert len(original_content) == len(changed_content)
+
+    mock_urlopen.return_value = _mock_http_response(original_content, etag='"orig"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+    dm.add_external("test/equal_len_mismatch.txt", "https://example.com/equal_len_mismatch.txt")
+    cache_path = dm.get_local_cache_path("test/equal_len_mismatch.txt")
+    dm.close()
+
+    os.unlink(cache_path)
+    checkout_path = os.path.join(cleandir, "checkout", "test/equal_len_mismatch.txt")
+    if os.path.islink(checkout_path):
+        os.unlink(checkout_path)
+
+    head_resp = MagicMock()
+    head_resp.headers = http.client.HTTPMessage()
+    head_resp.headers['ETag'] = '"changed"'
+    head_resp.__enter__ = lambda s: s
+    head_resp.__exit__ = MagicMock(return_value=False)
+
+    get_resp = _mock_http_response(changed_content, etag='"changed"', content_length=len(changed_content))
+
+    mock_urlopen.side_effect = [head_resp, get_resp]
+
+    dm2 = DataManifest(manifest_path)
+    with pytest.raises(FileMismatchError, match="MD5 mismatch"):
+        dm2.sync_record("test/equal_len_mismatch.txt")
+    assert not os.path.exists(cache_path)
+    assert not [f for f in os.listdir(os.path.dirname(cache_path)) if f.startswith(".dm-tmp-")]
+    dm2.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
 def test_sync_http_external_size_mismatch(mock_urlopen, cleandir):
     """Cold HTTP download with an unchanged ETag but extra bytes raises a size mismatch, leaves no temp."""
     content = b"size check content"

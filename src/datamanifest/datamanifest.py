@@ -1,6 +1,7 @@
 import time
 import random
 import threading
+import contextlib
 from typing import Optional, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import boto3
@@ -12,11 +13,12 @@ import logging
 import os
 import re
 import shutil
-from pathlib import Path
 import io
 import string
 import tempfile
+import uuid
 
+from boto3.s3.transfer import TransferConfig
 from tqdm import tqdm
 import urllib.request
 import urllib.error
@@ -31,6 +33,11 @@ from .config import (
 
 
 logger = logging.getLogger(__name__)
+
+# Cold downloads stream through _HashingWriter, which relies on the classic transfer client's
+# in-order writes; opt out of the CRT client.
+_TRANSFER_CONFIG = TransferConfig()
+_TRANSFER_CONFIG.preferred_transfer_client = "classic"
 
 
 def random_string(length):
@@ -171,7 +178,7 @@ def _http_download_with_retry(url, dest_dir=None, desc='download', retries=3):
 
             md5 = hashlib.md5()
             size = 0
-            tmp_fd, tmp_path = tempfile.mkstemp(dir=dest_dir)
+            tmp_fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".dm-tmp-")
             try:
                 with os.fdopen(tmp_fd, 'wb') as tmp_fp:
                     with tqdm(total=total, unit='B', unit_scale=True,
@@ -224,21 +231,65 @@ def _download_http_to_file(url, local_cache_path, record, retries=3):
     meta = _http_download_with_retry(
         url, dest_dir=cache_dir, desc=os.path.basename(record.key), retries=retries
     )
-    tmp_path = meta["local_path"]
+    _install_verified_tmp(meta["local_path"], local_cache_path, record, meta["size"], meta["md5sum"], "HTTP")
+
+
+def _unlink_if_exists(path):
     try:
-        if record.md5sum and meta["md5sum"] != record.md5sum:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+class _HashingWriter:
+    """Write-only sink for download_fileobj. It has no seek/tell/seekable, so s3transfer
+    delivers bytes in order. Hashes only when compute_md5 is true."""
+
+    def __init__(self, fh, compute_md5):
+        self._fh = fh
+        self._md5 = hashlib.md5() if compute_md5 else None
+        self.bytes_written = 0
+
+    def write(self, data):
+        if self._md5 is not None:
+            self._md5.update(data)
+        self._fh.write(data)
+        self.bytes_written += len(data)
+        return len(data)
+
+    def hexdigest(self):
+        return self._md5.hexdigest() if self._md5 is not None else None
+
+
+def _install_verified_tmp(tmp_path, final_path, record, bytes_written, md5_hex, resource_kind):
+    """Check size (always) and md5 (when recorded) of a downloaded temp file, then chmod and
+    atomically rename it to final_path. The temp file is removed on any failure."""
+    try:
+        if bytes_written != record.size:
+            raise FileMismatchError(
+                f"Size mismatch for '{record.key}': expected {record.size} bytes, got {bytes_written}"
+            )
+        if record.md5sum and md5_hex != record.md5sum:
             raise FileMismatchError(
                 f"MD5 mismatch for '{record.key}': "
-                f"expected '{record.md5sum}', got '{meta['md5sum']}'. "
-                f"The upstream HTTP resource may have changed."
+                f"expected '{record.md5sum}', got '{md5_hex}'. "
+                f"The upstream {resource_kind} resource may have changed."
             )
-        os.rename(tmp_path, local_cache_path)
-        os.chmod(local_cache_path, DEFAULT_FILE_PERMISSIONS)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        os.chmod(tmp_path, DEFAULT_FILE_PERMISSIONS)
+        os.replace(tmp_path, final_path)
+    except BaseException:
+        _unlink_if_exists(tmp_path)
+        raise
+
+
+def _heal_dangling_symlink(local_path, local_cache_path):
+    """Atomically replace a dangling symlink at local_path with one pointing to local_cache_path."""
+    tmp_link = os.path.join(os.path.dirname(local_path), ".dm-tmp-" + uuid.uuid4().hex)
+    try:
+        os.symlink(local_cache_path, tmp_link)
+        os.replace(tmp_link, local_path)
+    except BaseException:
+        _unlink_if_exists(tmp_link)
         raise
 
 
@@ -544,33 +595,41 @@ class DataManifest:
                 version_id = record.s3_version_id
                 logger.info(f"Downloading '{remote_key}' (version: {version_id})")
                 remote_object = bucket.Object(remote_key)
-                if os.path.exists(local_cache_path):
-                    raise RuntimeError(
-                        f"local_cache_path '{local_cache_path}' already exists (this is unexpected)"
-                    )
+                # Each attempt streams into its own temp file, verifies size (and md5 when
+                # recorded), then renames into place, so concurrent fetchers never collide.
                 extra_args = {'VersionId': version_id} if version_id else {}
+                cache_dir = os.path.dirname(local_cache_path)
                 downloaded = False
                 for rr in range(retries):
+                    fd, tmp_path = tempfile.mkstemp(dir=cache_dir, prefix=".dm-tmp-")
                     try:
-                        remote_object.download_file(
-                            str(local_cache_path),
-                            ExtraArgs=extra_args
+                        with os.fdopen(fd, "wb") as fh:
+                            sink = _HashingWriter(fh, compute_md5=bool(record.md5sum))
+                            remote_object.download_fileobj(sink, ExtraArgs=extra_args, Config=_TRANSFER_CONFIG)
+                        if sink.bytes_written > record.size and rr < retries - 1:
+                            _unlink_if_exists(tmp_path)
+                            logger.error(f"Overran expected size for '{remote_key}'; retrying (attempt {rr+1})...")
+                            continue
+                        _install_verified_tmp(
+                            tmp_path, local_cache_path, record, sink.bytes_written, sink.hexdigest(), "S3"
                         )
                         downloaded = True
                         break
                     except botocore.exceptions.ResponseStreamingError:
+                        _unlink_if_exists(tmp_path)
                         logger.error(
                             f"Error downloading '{remote_key}' to '{local_cache_path}'"
                             f"Retrying with retry number {rr+1} after a word from our sponsor..."
                         )
                         time.sleep(random.uniform(10, 60))
+                    except BaseException:
+                        _unlink_if_exists(tmp_path)
+                        raise
 
                 if not downloaded:
                     raise RuntimeError(
                         f"Failed to download '{remote_key}' after {retries} retries"
                     )
-                # set the permissions and group
-                os.chmod(local_cache_path, DEFAULT_FILE_PERMISSIONS)
             else:
                 raise ValueError(f"Unsupported scheme: {record.remote_uri.scheme}")
 
@@ -586,25 +645,43 @@ class DataManifest:
         logger.info(f"Linking {local_cache_path} to '{local_path}'.")
         if os.path.exists(local_path):
             # Check if local_cache_path is the same as local_path after following filesystem links
-            if Path(local_path).resolve().as_posix() != local_cache_path:
-                raise FileMismatchError(
-                    f"{local_path} points to {Path(local_path).resolve().as_posix()} instead "
-                    f"of {local_cache_path}"
-                )
+            resolved = os.path.realpath(local_path)
+            if resolved != os.path.realpath(local_cache_path):
+                raise FileMismatchError(f"{local_path} points to {resolved} instead of {local_cache_path}")
         else:
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            # remove the symlink if it already exists
             if os.path.islink(local_path):
-                old_local_cache_path = os.readlink(local_path)
-                if os.path.islink(old_local_cache_path):
+                # dangling link: heal it atomically, but only if it is still dangling
+                try:
+                    old_local_cache_path = os.readlink(local_path)
+                except FileNotFoundError:  # a racer removed it
+                    old_local_cache_path = None
+                if old_local_cache_path is not None and os.path.islink(old_local_cache_path):
                     raise RuntimeError(
                         f"Nested symlink detected at '{old_local_cache_path}' — "
                         "the data manifest should never create nested links"
                     )
-                if old_local_cache_path != local_cache_path:
-                    os.unlink(local_path)
-
-            os.symlink(local_cache_path, local_path)
+                if os.path.exists(local_path):
+                    # a racer made this link resolve since the exists() check above
+                    resolved = os.path.realpath(local_path)
+                    if resolved != os.path.realpath(local_cache_path):
+                        raise FileMismatchError(f"{local_path} points to {resolved} instead of {local_cache_path}")
+                else:
+                    _heal_dangling_symlink(local_path, local_cache_path)
+            else:
+                try:
+                    os.symlink(local_cache_path, local_path)
+                except FileExistsError:
+                    try:
+                        existing = os.readlink(local_path)
+                    except OSError:  # not a symlink, or a racer removed it
+                        raise FileMismatchError(
+                            f"{local_path} exists and is not a symlink to {local_cache_path}"
+                        )
+                    if not os.path.isabs(existing):
+                        existing = os.path.join(os.path.dirname(local_path), existing)
+                    if os.path.realpath(existing) != os.path.realpath(local_cache_path):
+                        raise FileMismatchError(f"{local_path} points to {existing} instead of {local_cache_path}")
 
     @staticmethod
     def _build_datastore_suffix(key, file_hash):
@@ -683,9 +760,9 @@ class DataManifest:
                     key, val = parts
                     config[key.strip()] = val.strip()
         except FileNotFoundError:
-            raise MissingLocalConfigError(f"Could not find a local config file at '{cls.local_config_path(manifest_path)}'\nHint: You probably need to run checkout.")
+            raise MissingLocalConfigError(f"Could not find a local config file at '{cls.local_config_path(manifest_path)}'\nHint: You probably need to run checkout, or pass checkout_prefix= and local_cache_prefix= to DataManifest().")
         except OSError as e:
-            raise MissingLocalConfigError(f"Could not read local config file at '{cls.local_config_path(manifest_path)}': {e}\nHint: You probably need to run checkout.")
+            raise MissingLocalConfigError(f"Could not read local config file at '{cls.local_config_path(manifest_path)}': {e}\nHint: You probably need to run checkout, or pass checkout_prefix= and local_cache_prefix= to DataManifest().")
         
         # validate version (after successfully reading the file)
         if "MANIFEST_VERSION" not in config:
@@ -823,39 +900,63 @@ class DataManifest:
 
         return data
 
-    def __init__(self, manifest_fname):
+    def __init__(self, manifest_fname, *, checkout_prefix=None, local_cache_prefix=None):
+        """Open a data manifest.
+
+        By default the checkout and cache locations come from the `.local_config` file
+        that `checkout()` writes beside the manifest. Pass both `checkout_prefix` and
+        `local_cache_prefix` to open a manifest without a `.local_config` (e.g. from a
+        read-only location); the config file is then not read even if it exists, and
+        nothing is written beside the manifest. Use `DataManifest` for read-only
+        manifests: `DataManifestWriter` still opens the manifest for writing.
+
+        Both keywords or neither must be given. This is intentionally stricter than
+        `checkout()`, where `local_cache_prefix` may fall back to LOCAL_DATA_MIRROR_PATH
+        or a tmp directory. A relative prefix resolves against the cwd. Keyword values
+        are validated and created if missing; values read from `.local_config` are not.
+        """
+        if (checkout_prefix is None) != (local_cache_prefix is None):
+            raise ValueError("checkout_prefix and local_cache_prefix must be given together")
         self.fname = manifest_fname
         self._fp = open(manifest_fname, "r")
 
-        # read the header and extract any config values (currently only the remote datastore)
-        manifest_config, self.header, header_offset = self._load_header(
-            self._fp
-        )
-        # find the remote data store prefix. We use passed argument, data manifest config value, and environment
-        # variables in that order
-        remote_datastore_uri = manifest_config.get("REMOTE_DATA_MIRROR_URI")
-        if remote_datastore_uri is None:
-            raise ValueError(
-                "Must specify the remote_datastore_uri as a config option in the data manifest"
+        try:
+            # read the header and extract any config values (currently only the remote datastore)
+            manifest_config, self.header, header_offset = self._load_header(
+                self._fp
             )
-        self.remote_datastore_uri = RemotePath.from_uri(remote_datastore_uri)
+            # find the remote data store prefix. We use passed argument, data manifest config value, and
+            # environment variables in that order
+            remote_datastore_uri = manifest_config.get("REMOTE_DATA_MIRROR_URI")
+            if remote_datastore_uri is None:
+                raise ValueError(
+                    "Must specify the remote_datastore_uri as a config option in the data manifest"
+                )
+            self.remote_datastore_uri = RemotePath.from_uri(remote_datastore_uri)
 
-        self.local_cache_path_suffix = manifest_config["LOCAL_CACHE_PATH_SUFFIX"]
+            self.local_cache_path_suffix = manifest_config["LOCAL_CACHE_PATH_SUFFIX"]
 
-        # the local config file should be written by a call to checkout
-        local_config = self._read_local_config(manifest_fname)
-        try:
-            self.checkout_prefix = local_config['CHECKOUT_PREFIX']
-        except KeyError:
-            raise MissingLocalConfigError(f"CHECKOUT_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
+            if checkout_prefix is not None:
+                self.checkout_prefix = self._init_checkout_prefix(checkout_prefix)
+                self.local_cache_prefix = self._init_local_cache(local_cache_prefix, self.local_cache_path_suffix)
+            else:
+                # the local config file should be written by a call to checkout
+                local_config = self._read_local_config(manifest_fname)
+                try:
+                    self.checkout_prefix = local_config['CHECKOUT_PREFIX']
+                except KeyError:
+                    raise MissingLocalConfigError(f"CHECKOUT_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
 
-        try:
-            self.local_cache_prefix = local_config['LOCAL_CACHE_PREFIX']
-        except KeyError:
-            raise MissingLocalConfigError(f"LOCAL_CACHE_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
+                try:
+                    self.local_cache_prefix = local_config['LOCAL_CACHE_PREFIX']
+                except KeyError:
+                    raise MissingLocalConfigError(f"LOCAL_CACHE_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
 
-        self._etag_drift_keys = set()
-        self._data = self._read_records(header_offset)
+            self._etag_drift_keys = set()
+            self._data = self._read_records(header_offset)
+        except BaseException:
+            self._fp.close()
+            raise
 
 
     @staticmethod
@@ -1003,7 +1104,7 @@ class DataManifest:
         if keys is None:
             target_keys = list(self.keys())
         else:
-            target_keys = list(keys)
+            target_keys = list(dict.fromkeys(keys))
             unknown = set(target_keys) - set(self._data.keys())
             if unknown:
                 sample = sorted(unknown)[:10]
@@ -1157,6 +1258,8 @@ class DataManifestWriter(DataManifest):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._save_lock = threading.Lock()
+        self._batch_depth = 0
+        self._batch_dirty = False
 
         # Snapshot file content at open time for conflict detection
         self._fp.seek(0)
@@ -1353,7 +1456,29 @@ class DataManifestWriter(DataManifest):
         5. If clean, delete the backup.
         """
         with self._save_lock:
+            if self._batch_depth > 0:
+                self._batch_dirty = True
+                return
             self._save_to_disk_unlocked()
+            self._batch_dirty = False
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Defer manifest saves until the outermost batch() exits, then save once.
+
+        The save also runs when the block raises. Inside batch(), a mutating call returns
+        before its change is on disk. The deferral is per instance, not per thread.
+        """
+        with self._save_lock:
+            self._batch_depth += 1
+        try:
+            yield self
+        finally:
+            with self._save_lock:
+                self._batch_depth -= 1
+                if self._batch_depth == 0 and self._batch_dirty:
+                    self._save_to_disk_unlocked()
+                    self._batch_dirty = False
 
     def _save_to_disk_unlocked(self):
         """Internal save implementation. Must be called with _save_lock held."""
@@ -1497,22 +1622,31 @@ class DataManifestWriter(DataManifest):
             if key in self:
                 raise KeyAlreadyExistsError(f"'{key}' is duplicated in '{self.fname}'")
 
+        old_record = self._data.get(key)
         # add the data record into the object (version_id will be set after upload)
         self._data[key] = self._build_new_data_manifest_record(key, fname_to_add, notes)
-        # Add the file to the remote datastore and get the version ID
-        version_id, etag = self._upload_to_s3(key, fname_to_add)
-        # Update the record's remote_uri with the version ID and s3_hash with the ETag
-        old_remote_uri = self._data[key].remote_uri
-        new_remote_uri = dataclasses.replace(old_remote_uri, version_id=version_id)
-        self._data[key] = dataclasses.replace(self._data[key], remote_uri=new_remote_uri, s3_hash=etag)
-        # Copy the file to the local cache
-        self._copy_local_file_to_local_cache(key, fname_to_add)
-        if is_update:
-            # remove the symlink for the old file
-            os.unlink(old_local_path)
-        # Link the file from the local cache to the local datastore
-        self._update_local_checkout(key)
-        # update the data manifest on disk
+        try:
+            # Add the file to the remote datastore and get the version ID
+            version_id, etag = self._upload_to_s3(key, fname_to_add)
+            # Update the record's remote_uri with the version ID and s3_hash with the ETag
+            old_remote_uri = self._data[key].remote_uri
+            new_remote_uri = dataclasses.replace(old_remote_uri, version_id=version_id)
+            self._data[key] = dataclasses.replace(self._data[key], remote_uri=new_remote_uri, s3_hash=etag)
+            # Copy the file to the local cache
+            self._copy_local_file_to_local_cache(key, fname_to_add)
+            if is_update:
+                # remove the symlink for the old file
+                os.unlink(old_local_path)
+            # Link the file from the local cache to the local datastore
+            self._update_local_checkout(key)
+        except BaseException:
+            # Roll back so a later save (e.g. batch()'s finally) never writes a half-built record
+            if is_update:
+                self._data[key] = old_record
+            else:
+                self._data.pop(key, None)
+            raise
+        # update the data manifest on disk (outside the rollback: a CONFLICT here means it is already on disk)
         self._save_to_disk()
 
     def add(self, key, fname_to_add, notes="", exists_ok=False):
@@ -1532,7 +1666,7 @@ class DataManifestWriter(DataManifest):
                 self._data[key], fname_to_add, check_md5sum=False
             )
 
-    def add_external(self, key, uri=None, notes="", **kwargs):
+    def add_external(self, key, uri=None, notes="", *, s3_uri=None):
         """Add an external resource to the manifest.
 
         Supports S3 (s3://), HTTP (http://), and HTTPS (https://) URIs.
@@ -1540,13 +1674,13 @@ class DataManifestWriter(DataManifest):
         For HTTP(S): downloads the full file to compute md5 content pin.
         """
         # Backward compatibility: accept s3_uri= as keyword arg
-        if uri is None and "s3_uri" in kwargs:
+        if uri is None and s3_uri is not None:
             import warnings
             warnings.warn(
                 "add_external(s3_uri=...) is deprecated, use uri=... instead",
                 DeprecationWarning, stacklevel=2,
             )
-            uri = kwargs.pop("s3_uri")
+            uri = s3_uri
         if uri is None:
             raise TypeError("add_external() missing required argument: 'uri'")
 
@@ -1620,12 +1754,14 @@ class DataManifestWriter(DataManifest):
                 shutil.move(meta["local_path"], cache_path)
                 os.chmod(cache_path, DEFAULT_FILE_PERMISSIONS)
                 self._update_local_checkout(key)
-                self._save_to_disk()
-            except Exception:
+            except BaseException:
+                # Roll back the record; never delete cache_path, which is shared and content-addressed.
+                self._data.pop(key, None)
                 # Clean up temp file if anything fails after download
                 if os.path.exists(meta["local_path"]):
                     os.unlink(meta["local_path"])
                 raise
+            self._save_to_disk()
         else:
             raise ValueError(f"Unsupported URI scheme: {parsed.scheme}")
 

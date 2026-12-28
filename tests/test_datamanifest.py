@@ -1,9 +1,8 @@
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
-
-from urllib.parse import urlparse
 
 import boto3
 import botocore
@@ -23,6 +22,7 @@ from datamanifest.datamanifest import (
     calc_md5sum_from_remote_uri,
     calc_md5sum_from_fname,
     validate_key,
+    DEFAULT_FILE_PERMISSIONS,
     DEFAULT_FOLDER_PERMISSIONS,
     random_string,
     _check_s3_versioning_enabled,
@@ -30,6 +30,15 @@ from datamanifest.datamanifest import (
 )
 
 from contextlib import contextmanager
+
+from s3_helpers import (
+    RUN_PREFIX,
+    S3_TEST_BUCKET,
+    _purge_versions,
+    mark_s3_touched,
+    purge_s3_prefix,
+    run_s3_uri,
+)
 
 @contextmanager
 def environment_variables(**kwargs):
@@ -41,23 +50,6 @@ def environment_variables(**kwargs):
         for key in kwargs:
             del os.environ[key]
         os.environ.update(old_env_vars)
-
-
-def _find_current_git_hash():
-    try:
-        res = subprocess.run(
-            "git rev-parse --verify HEAD",
-            shell=True,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        rv = res.stdout.strip().decode()
-        if len(rv) == 0:
-            rv = random_string(16)
-    except subprocess.CalledProcessError:
-        rv = random_string(16)
-    return rv
 
 
 def _find_current_git_branch():
@@ -77,9 +69,6 @@ def _find_current_git_branch():
     return rv
 
 
-S3_TEST_BUCKET = "karius-biomarker-data-assets"
-S3_TEST_BASE_PATH = "test/datamanifest"
-GIT_HASH = _find_current_git_hash()
 GIT_BRANCH = _find_current_git_branch()
 
 
@@ -108,6 +97,8 @@ def check_s3_bucket_versioning():
             f"Error checking S3 bucket versioning for '{S3_TEST_BUCKET}': {e}. "
             f"Please ensure the bucket exists and you have the necessary permissions."
         )
+    # only after the check passes: a run that cannot reach S3 writes nothing and must not purge
+    mark_s3_touched()
 
 
 @pytest.fixture()
@@ -150,26 +141,6 @@ def s3_uri_exists(remote_path):
         return True
 
 
-def _purge_versions(bucket_name, prefix):
-    """Delete every object version and delete marker under a prefix.
-
-    The test bucket has versioning enabled (DataManifest requires it), so
-    .objects.filter().delete() and client.delete_object() are not enough: they
-    only remove the *current* version of a key, leaving every noncurrent
-    version behind and adding a delete marker on top. That residue is
-    invisible to `aws s3 ls` and grows without bound across runs.
-    .object_versions covers versions and delete markers both.
-    """
-    bucket = boto3.resource("s3").Bucket(bucket_name)
-    bucket.object_versions.filter(Prefix=prefix).delete()
-
-
-def purge_s3_prefix(uri):
-    """Delete everything under a test datastore URI, including old versions."""
-    parsed = urlparse(uri)
-    _purge_versions(parsed.netloc, parsed.path.lstrip("/"))
-
-
 def purge_s3_key(bucket_name, key):
     """Delete a single object and all of its versions."""
     _purge_versions(bucket_name, key)
@@ -210,10 +181,7 @@ def manifest_fname(cleandir, check_s3_bucket_versioning):
     # or docker mounts.
     os.chmod(local_cache_prefix, DEFAULT_FOLDER_PERMISSIONS)
 
-    if S3_TEST_BASE_PATH:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-{random_string(16)}"
-    else:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{GIT_HASH}-{random_string(16)}"
+    remote_datastore_uri = run_s3_uri("datastore")
 
     manifest = DataManifestWriter.new(
         manifest_fname,
@@ -256,10 +224,7 @@ def test_new_dm_on_class_init(cleandir, check_s3_bucket_versioning, s3_cleanup):
     # or docker mounts.
     os.chmod(local_cache_prefix, DEFAULT_FOLDER_PERMISSIONS)
 
-    if S3_TEST_BASE_PATH:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-{random_string(16)}"
-    else:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{GIT_HASH}-{random_string(16)}"
+    remote_datastore_uri = run_s3_uri("datastore")
     s3_cleanup(remote_datastore_uri)
 
     with DataManifestWriter.new(
@@ -1274,10 +1239,7 @@ def test_v2_to_v3_upgrade_on_write(cleandir, check_s3_bucket_versioning, s3_clea
 
     checkout_prefix = os.path.normpath(os.path.join(cleandir, "./checkout"))
 
-    if S3_TEST_BASE_PATH:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-{random_string(16)}"
-    else:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{GIT_HASH}-{random_string(16)}"
+    remote_datastore_uri = run_s3_uri("datastore")
     s3_cleanup(remote_datastore_uri)
 
     # Create a v3 manifest with one file, then downgrade it to v2 format on disk
@@ -1406,7 +1368,7 @@ def test_add_external_sync_multipart(manifest_fname, cleandir2, check_s3_bucket_
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    multipart_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/multipart_test.bin"
+    multipart_key = f"{RUN_PREFIX}{random_string(16)}/multipart_test.bin"
     test_content = b"X" * 100
     test_file = os.path.join(cleandir2, "multipart_test.bin")
     with open(test_file, "wb") as f:
@@ -1447,7 +1409,7 @@ def test_add_external_resync_multipart(manifest_fname, cleandir2, check_s3_bucke
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    multipart_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/resync_test.bin"
+    multipart_key = f"{RUN_PREFIX}{random_string(16)}/resync_test.bin"
     test_content = b"Y" * 50
     test_file = os.path.join(cleandir2, "resync_test.bin")
     with open(test_file, "wb") as f:
@@ -1508,7 +1470,7 @@ def test_add_external_validate_post_sync_multipart(manifest_fname, cleandir2, ch
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    multipart_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/validate_mp.bin"
+    multipart_key = f"{RUN_PREFIX}{random_string(16)}/validate_mp.bin"
     test_file = os.path.join(cleandir2, "validate_mp.bin")
     with open(test_file, "wb") as f:
         f.write(b"Z" * 75)
@@ -1819,7 +1781,7 @@ def test_etag_check_detects_replaced_file(manifest_fname, cleandir2, check_s3_bu
         manifest_path = dm.fname
 
     # Upload a file so we have a real S3 object to point at
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/replaceable.txt"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/replaceable.txt"
     test_file = os.path.join(cleandir2, "replaceable.txt")
     with open(test_file, "w") as f:
         f.write("original content")
@@ -1879,7 +1841,7 @@ def test_skip_remote_check_flag_bypasses_etag(manifest_fname, cleandir2, check_s
         bucket_name = record.remote_uri.bucket
         manifest_path = dm.fname
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/skip_check.txt"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/skip_check.txt"
     test_file = os.path.join(cleandir2, "skip_check.txt")
     with open(test_file, "w") as f:
         f.write("skip check content")
@@ -1916,7 +1878,7 @@ def test_etag_check_on_resync_cached(manifest_fname, cleandir2, check_s3_bucket_
         bucket_name = record.remote_uri.bucket
         manifest_path = dm.fname
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/cached_drift.txt"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/cached_drift.txt"
     test_file = os.path.join(cleandir2, "cached_drift.txt")
     with open(test_file, "w") as f:
         f.write("cached content")
@@ -1959,7 +1921,7 @@ def test_md5sum_backfill_on_writer_sync(manifest_fname, cleandir2, check_s3_buck
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/backfill_test.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/backfill_test.bin"
     # File must be larger than multipart_chunksize to actually produce a multipart upload
     test_content = b"B" * (6 * 1024 * 1024)  # 6 MB
     test_file = os.path.join(cleandir2, "backfill_test.bin")
@@ -2005,7 +1967,7 @@ def test_md5sum_backfill_idempotent(manifest_fname, cleandir2, check_s3_bucket_v
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/idempotent_test.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/idempotent_test.bin"
     test_content = b"I" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "idempotent_test.bin")
     with open(test_file, "wb") as f:
@@ -2045,7 +2007,7 @@ def test_reader_sync_does_not_backfill(manifest_fname, cleandir2, check_s3_bucke
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/no_backfill.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/no_backfill.bin"
     test_content = b"N" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "no_backfill.bin")
     with open(test_file, "wb") as f:
@@ -2079,7 +2041,7 @@ def test_md5sum_backfill_enables_full_validate(manifest_fname, cleandir2, check_
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/validate_after_backfill.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/validate_after_backfill.bin"
     test_content = b"V" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "validate_after_backfill.bin")
     with open(test_file, "wb") as f:
@@ -2118,7 +2080,7 @@ def test_sync_main_auto_upgrade_to_writer(manifest_fname, cleandir2, check_s3_bu
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/sync_main_test.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/sync_main_test.bin"
     test_content = b"S" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "sync_main_test.bin")
     with open(test_file, "wb") as f:
@@ -2221,6 +2183,7 @@ def test_build_datastore_suffix_rejects_empty_hash():
 # HTTP External Resource Tests
 # ---------------------------------------------------------------------------
 
+import dataclasses
 import hashlib
 import http.client
 import io
@@ -2430,11 +2393,12 @@ def test_sync_http_external_md5_match(mock_urlopen, cleandir):
     assert os.path.exists(cache_path)
     with open(cache_path, "rb") as f:
         assert f.read() == content
+    assert stat.S_IMODE(os.stat(cache_path).st_mode) == DEFAULT_FILE_PERMISSIONS
     dm2.close()
 
 
 @patch("datamanifest.datamanifest.urllib.request.urlopen")
-def test_sync_http_external_md5_mismatch(mock_urlopen, cleandir):
+def test_sync_http_external_changed_length_raises_size_mismatch(mock_urlopen, cleandir):
     """Test 7: Sync raises FileMismatchError when re-downloaded content has different md5."""
     original_content = b"original content"
     changed_content = b"CHANGED content!!!"
@@ -2465,8 +2429,73 @@ def test_sync_http_external_md5_mismatch(mock_urlopen, cleandir):
     mock_urlopen.side_effect = [head_resp, get_resp]
 
     dm2 = DataManifest(manifest_path)
-    with pytest.raises(FileMismatchError, match="MD5 mismatch"):
+    # 16 vs 18 bytes: the size check runs before the md5 check
+    with pytest.raises(FileMismatchError, match="Size mismatch"):
         dm2.sync_record("test/mismatch.txt")
+    dm2.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_sync_http_external_md5_mismatch_equal_length(mock_urlopen, cleandir):
+    """Equal-length content change: size check passes, md5 check raises FileMismatchError."""
+    original_content = b"original content"
+    changed_content = b"ORIGINAL content"
+    assert len(original_content) == len(changed_content)
+
+    mock_urlopen.return_value = _mock_http_response(original_content, etag='"orig"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+    dm.add_external("test/equal_len_mismatch.txt", "https://example.com/equal_len_mismatch.txt")
+    cache_path = dm.get_local_cache_path("test/equal_len_mismatch.txt")
+    dm.close()
+
+    os.unlink(cache_path)
+    checkout_path = os.path.join(cleandir, "checkout", "test/equal_len_mismatch.txt")
+    if os.path.islink(checkout_path):
+        os.unlink(checkout_path)
+
+    head_resp = MagicMock()
+    head_resp.headers = http.client.HTTPMessage()
+    head_resp.headers['ETag'] = '"changed"'
+    head_resp.__enter__ = lambda s: s
+    head_resp.__exit__ = MagicMock(return_value=False)
+
+    get_resp = _mock_http_response(changed_content, etag='"changed"', content_length=len(changed_content))
+
+    mock_urlopen.side_effect = [head_resp, get_resp]
+
+    dm2 = DataManifest(manifest_path)
+    with pytest.raises(FileMismatchError, match="MD5 mismatch"):
+        dm2.sync_record("test/equal_len_mismatch.txt")
+    assert not os.path.exists(cache_path)
+    assert not [f for f in os.listdir(os.path.dirname(cache_path)) if f.startswith(".dm-tmp-")]
+    dm2.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_sync_http_external_size_mismatch(mock_urlopen, cleandir):
+    """Cold HTTP download with an unchanged ETag but extra bytes raises a size mismatch, leaves no temp."""
+    content = b"size check content"
+    mock_urlopen.return_value = _mock_http_response(content, etag='"same"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+    dm.add_external("test/size.txt", "https://example.com/size.txt")
+    cache_path = dm.get_local_cache_path("test/size.txt")
+    dm.close()
+    os.unlink(cache_path)
+
+    head_resp = MagicMock()
+    head_resp.headers = http.client.HTTPMessage()
+    head_resp.headers['ETag'] = '"same"'
+    head_resp.__enter__ = lambda s: s
+    head_resp.__exit__ = MagicMock(return_value=False)
+    mock_urlopen.side_effect = [head_resp, _mock_http_response(content + b"!", etag='"same"')]
+
+    dm2 = DataManifest(manifest_path)
+    with pytest.raises(FileMismatchError, match="Size mismatch"):
+        dm2.sync_record("test/size.txt")
+    assert not os.path.exists(cache_path)
+    assert not [f for f in os.listdir(os.path.dirname(cache_path)) if f.startswith(".dm-tmp-")]
     dm2.close()
 
 
@@ -2680,3 +2709,404 @@ def test_add_external_s3_uri_backward_compat(mock_urlopen, cleandir):
     assert record.source_uri == "https://example.com/compat.txt"
     assert record.md5sum == hashlib.md5(content).hexdigest()
     dm.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_add_external_uri_and_s3_uri_both_given_ignores_s3_uri(mock_urlopen, cleandir):
+    """When both uri and the deprecated s3_uri are given, uri wins and s3_uri is ignored."""
+    content = b"both given content"
+    mock_urlopen.return_value = _mock_http_response(content, etag='"both"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+
+    import warnings
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        dm.add_external(
+            "test/both.txt",
+            "https://example.com/real.txt",
+            s3_uri="https://example.com/ignored.txt",
+        )
+        assert not any(issubclass(x.category, DeprecationWarning) for x in w)
+
+    mock_urlopen.assert_called_with("https://example.com/real.txt", timeout=300)
+    record = dm.get("test/both.txt", validate=False)
+    assert record.source_uri == "https://example.com/real.txt"
+    dm.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_add_external_rejects_unknown_kwargs(mock_urlopen, cleandir):
+    """Test: add_external raises TypeError for a misspelled keyword instead of ignoring it."""
+    mock_urlopen.return_value = _mock_http_response(b"content", etag='"x"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+    with pytest.raises(TypeError):
+        dm.add_external("test/typo.txt", "https://example.com/typo.txt", nots="x")
+    assert "test/typo.txt" not in dm
+    mock_urlopen.assert_not_called()
+    dm.close()
+
+
+def test_all_exceptions_exported():
+    """Every public exception class in datamanifest.datamanifest is exported from the package."""
+    import inspect
+    import datamanifest
+    import datamanifest.datamanifest as dm_module
+
+    exceptions = {
+        name: cls for name, cls in inspect.getmembers(dm_module, inspect.isclass)
+        if issubclass(cls, BaseException) and cls.__module__ == dm_module.__name__ and not name.startswith("_")
+    }
+    assert exceptions, "expected at least one exception class"
+    for name, cls in exceptions.items():
+        assert name in datamanifest.__all__, name
+        assert getattr(datamanifest, name) is cls, name
+
+
+def test_changelog_version_matches_pyproject():
+    """The first `## [x.y.z]` heading in CHANGELOG.md equals the pyproject.toml version."""
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "pyproject.toml")) as f:
+        pyproject_version = re.search(r'^version = "([^"]+)"', f.read(), re.M).group(1)
+    with open(os.path.join(root, "CHANGELOG.md")) as f:
+        match = re.search(r"^## \[(\d+\.\d+\.\d+)\]", f.read(), re.M)
+    assert match, "CHANGELOG.md has no '## [x.y.z]' heading"
+    changelog_version = match.group(1)
+    assert changelog_version == pyproject_version
+
+
+def test_open_with_prefixes_from_read_only_dir(manifest_fname, cleandir2):
+    """A manifest in a read-only dir with no .local_config opens and syncs with explicit prefixes."""
+    ro_dir = os.path.join(cleandir2, "ro")
+    os.makedirs(ro_dir)
+    ro_manifest = os.path.join(ro_dir, os.path.basename(manifest_fname))
+    shutil.copyfile(manifest_fname, ro_manifest)
+    checkout_prefix = os.path.join(cleandir2, "checkout")
+    local_cache_prefix = os.path.join(cleandir2, "cache")
+
+    orig_mode = os.stat(ro_dir).st_mode
+    os.chmod(ro_manifest, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        before = sorted(os.listdir(ro_dir))
+        with DataManifest(
+            ro_manifest, checkout_prefix=checkout_prefix, local_cache_prefix=local_cache_prefix
+        ) as dm:
+            dm.sync()
+            assert dm.checkout_prefix == checkout_prefix
+            assert dm.local_cache_prefix == local_cache_prefix
+            for key in dm.keys():
+                assert os.path.exists(os.path.join(checkout_prefix, key))
+        after = sorted(os.listdir(ro_dir))
+        # root bypasses directory permissions, so only the listing check is meaningful then
+        if os.geteuid() != 0:
+            assert not os.access(ro_dir, os.W_OK)
+        assert after == before == [os.path.basename(ro_manifest)]
+    finally:
+        os.chmod(ro_dir, orig_mode)
+
+
+def test_open_with_prefixes_ignores_local_config(manifest_fname, cleandir2):
+    """Explicit prefixes win over an existing .local_config."""
+    checkout_prefix = os.path.join(cleandir2, "checkout")
+    local_cache_prefix = os.path.join(cleandir2, "cache")
+    with DataManifest(manifest_fname, checkout_prefix=checkout_prefix, local_cache_prefix=local_cache_prefix) as dm:
+        assert dm.checkout_prefix == checkout_prefix
+        assert dm.local_cache_prefix == local_cache_prefix
+        assert os.path.isdir(checkout_prefix)
+        assert os.path.isdir(local_cache_prefix)
+
+
+def test_open_with_relative_prefix_resolves_against_cwd(tmp_path, monkeypatch):
+    """A relative checkout_prefix/local_cache_prefix keyword resolves against the cwd."""
+    monkeypatch.chdir(tmp_path)
+    manifest_path = _write_bare_manifest(str(tmp_path))
+    with DataManifest(manifest_path, checkout_prefix="co", local_cache_prefix="cache") as dm:
+        assert dm.checkout_prefix == os.path.join(str(tmp_path), "co")
+        assert dm.local_cache_prefix == os.path.join(str(tmp_path), "cache")
+
+
+def _write_bare_manifest(dirname):
+    manifest_path = os.path.join(dirname, "bare.data_manifest.tsv")
+    with open(manifest_path, "w") as f:
+        f.write(f"#MANIFEST_VERSION={MANIFEST_VERSION}\n")
+        f.write("#REMOTE_DATA_MIRROR_URI=s3://bucket/path\n")
+        f.write("#LOCAL_CACHE_PATH_SUFFIX=./cache/\n")
+        f.write("key\ts3_version_id\tmd5sum\ts3_hash\tsize\tsource_uri\tnotes\n")
+    return manifest_path
+
+
+@pytest.mark.parametrize("kwargs", [{"checkout_prefix": "co"}, {"local_cache_prefix": "cache"}])
+def test_open_with_one_prefix_raises(cleandir, kwargs):
+    manifest_path = _write_bare_manifest(cleandir)
+    with pytest.raises(ValueError, match="must be given together"):
+        DataManifest(manifest_path, **kwargs)
+
+
+def test_missing_local_config_hint_mentions_keywords(cleandir):
+    manifest_path = _write_bare_manifest(cleandir)
+    with pytest.raises(MissingLocalConfigError, match="pass checkout_prefix= and local_cache_prefix="):
+        DataManifest(manifest_path)
+
+
+def test_init_closes_fp_on_prefix_error(cleandir):
+    """An InvalidPrefix raised while initializing checkout/cache prefixes must not leak self._fp."""
+    manifest_path = _write_bare_manifest(cleandir)
+    opened = []
+    real_open = open
+
+    def spy_open(path, *args, **kwargs):
+        fp = real_open(path, *args, **kwargs)
+        if path == manifest_path:
+            opened.append(fp)
+        return fp
+
+    with patch("datamanifest.datamanifest.open", side_effect=spy_open):
+        with pytest.raises(InvalidPrefix):
+            DataManifest(manifest_path, checkout_prefix="bad!prefix", local_cache_prefix="cache")
+
+    assert opened, "test did not observe the manifest being opened"
+    assert opened[0].closed, "self._fp was left open after __init__ raised"
+
+
+def _add_http_externals(dm, mock_urlopen, n):
+    mock_urlopen.side_effect = lambda *a, **kw: _mock_http_response(b"batch content", etag='"b"')
+    for i in range(n):
+        dm.add_external(f"batch/f{i}.txt", f"https://example.com/f{i}.txt")
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_add_external_saves_once(mock_urlopen, cleandir):
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with dm.batch():
+                _add_http_externals(dm, mock_urlopen, 20)
+                assert spy.call_count == 0
+            assert spy.call_count == 1
+    with DataManifest(manifest_path) as dm:
+        assert len(dm) == 20
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_nested_saves_once(mock_urlopen, cleandir):
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with dm.batch():
+                _add_http_externals(dm, mock_urlopen, 2)
+                with dm.batch():
+                    dm.add_external("batch/inner.txt", "https://example.com/inner.txt")
+                assert spy.call_count == 0
+            assert spy.call_count == 1
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_saves_on_exception(mock_urlopen, cleandir):
+    """The exception propagates, and the mutation made before it is still saved once."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with pytest.raises(RuntimeError, match="boom"):
+                with dm.batch():
+                    _add_http_externals(dm, mock_urlopen, 1)
+                    raise RuntimeError("boom")
+            assert spy.call_count == 1
+    with DataManifest(manifest_path) as dm:
+        assert "batch/f0.txt" in dm
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_save_failure_chains_original_exception(mock_urlopen, cleandir):
+    """A save failure in batch()'s finally escapes instead of the original exception,
+    with the original exception attached as its __context__."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", side_effect=OSError("save failed")):
+            with pytest.raises(OSError, match="save failed") as excinfo:
+                with dm.batch():
+                    _add_http_externals(dm, mock_urlopen, 1)
+                    raise ValueError("body")
+            assert isinstance(excinfo.value.__context__, ValueError)
+            assert str(excinfo.value.__context__) == "body"
+        assert dm._batch_depth == 0
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            dm.add_external("batch/after.txt", "https://example.com/after.txt")
+            assert spy.call_count == 1
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_dirty_survives_failed_final_save(mock_urlopen, cleandir):
+    """A failed final save in batch()'s finally leaves _batch_dirty True, so the mutation
+    is not lost: a later save attempt still writes it."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", side_effect=OSError("save failed")):
+            with pytest.raises(OSError, match="save failed"):
+                with dm.batch():
+                    _add_http_externals(dm, mock_urlopen, 1)
+        assert dm._batch_depth == 0
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with dm.batch():
+                pass
+            assert spy.call_count == 1
+    with DataManifest(manifest_path) as dm:
+        assert "batch/f0.txt" in dm
+
+
+def test_batch_exception_before_mutation_does_not_save(cleandir):
+    """A raise inside batch() with no prior mutation must not trigger a save."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with pytest.raises(RuntimeError, match="x"):
+                with dm.batch():
+                    raise RuntimeError("x")
+            assert spy.call_count == 0
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_no_batch_saves_per_mutation(mock_urlopen, cleandir):
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            _add_http_externals(dm, mock_urlopen, 3)
+            assert spy.call_count == 3
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_sync_backfill_saves_once(mock_urlopen, cleandir):
+    """Writer sync() backfilling several md5sums inside batch() saves once."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        _add_http_externals(dm, mock_urlopen, 3)
+        for key in dm.keys():
+            dm._data[key] = dataclasses.replace(dm._data[key], md5sum="")
+        with patch.object(DataManifest, "sync_record", lambda self, key, **kw: self._data[key]):
+            with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+                with dm.batch():
+                    dm.sync()
+                assert spy.call_count == 1
+        assert all(dm._data[key].md5sum for key in dm.keys())
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_add_external_http_rollback_in_batch(mock_urlopen, cleandir):
+    """A failed HTTP add_external inside batch() is not persisted by the finally-save.
+    _update_local_checkout runs after the cache file is installed, so the failure point
+    here is after install: the rollback must not delete the shared cache file."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with dm.batch():
+            _add_http_externals(dm, mock_urlopen, 1)
+            cache_path_holder = {}
+
+            def fail_checkout(key):
+                cache_path_holder["path"] = dm.get_local_cache_path(key)
+                raise OSError("link failed")
+
+            with patch.object(dm, "_update_local_checkout", side_effect=fail_checkout):
+                with pytest.raises(OSError, match="link failed"):
+                    dm.add_external("batch/bad.txt", "https://example.com/bad.txt")
+            assert "batch/bad.txt" not in dm
+            assert os.path.exists(cache_path_holder["path"])
+    with DataManifest(manifest_path) as dm:
+        assert "batch/f0.txt" in dm
+        assert "batch/bad.txt" not in dm
+
+
+def test_add_rollback_in_batch(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """A failed add inside batch() leaves a manifest that reopens without the failed key."""
+    good = os.path.join(cleandir2, "good.txt")
+    bad = os.path.join(cleandir2, "bad.txt")
+    for path in (good, bad):
+        with open(path, "w") as f:
+            f.write(path)
+
+    with DataManifestWriter(manifest_fname) as writer:
+        real_upload = writer._upload_to_s3
+
+        def upload(key, fname):
+            if key == "bad.txt":
+                raise KeyboardInterrupt
+            return real_upload(key, fname)
+
+        with patch.object(writer, "_upload_to_s3", side_effect=upload):
+            with pytest.raises(KeyboardInterrupt):
+                with writer.batch():
+                    writer.add("good.txt", good)
+                    writer.add("bad.txt", bad)
+
+    with DataManifest(manifest_fname) as dm:
+        assert "good.txt" in dm
+        assert "bad.txt" not in dm
+
+
+def test_update_rollback_in_batch(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """A failed update inside batch() keeps the prior record and the old checkout link."""
+    key = "eight_As.txt"
+    with DataManifest(manifest_fname) as dm:
+        old = dm.get(key, validate=False)
+        old_target = os.path.realpath(old.path)
+    new_file = os.path.join(cleandir2, "new.txt")
+    with open(new_file, "w") as f:
+        f.write("B" * 8)
+
+    with DataManifestWriter(manifest_fname) as writer:
+        with patch.object(writer, "_upload_to_s3", side_effect=RuntimeError("upload failed")):
+            with pytest.raises(RuntimeError, match="upload failed"):
+                with writer.batch():
+                    writer._save_to_disk()  # mark the batch dirty so the finally-save runs
+                    writer.update(key, new_file)
+
+    with DataManifest(manifest_fname) as dm:
+        record = dm.get(key, validate=False)
+        assert record.s3_version_id == old.s3_version_id
+        assert record.md5sum == old.md5sum
+        assert os.path.realpath(record.path) == old_target
+        assert os.path.exists(record.path)
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_add_external_http_save_conflict_key_stays(mock_urlopen, cleandir):
+    """A save CONFLICT outside batch() is not rolled back: add_external's rollback only
+    wraps the pre-save steps, so the key stays in the writer when the save itself raises."""
+    mock_urlopen.return_value = _mock_http_response(b"conflict content", etag='"e1"')
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", side_effect=RuntimeError("CONFLICT: ...")):
+            with pytest.raises(RuntimeError, match="CONFLICT"):
+                dm.add_external("ext/conflict.txt", "https://example.com/conflict.txt")
+        assert "ext/conflict.txt" in dm
+
+
+def test_add_save_conflict_key_stays(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """Same, for add(): a save CONFLICT outside batch() leaves the key in the writer,
+    because _add_or_update's rollback never wraps the _save_to_disk() call."""
+    new_file = os.path.join(cleandir2, "new.txt")
+    with open(new_file, "w") as f:
+        f.write("new content")
+    with DataManifestWriter(manifest_fname) as writer:
+        with patch.object(writer, "_save_to_disk_unlocked", side_effect=RuntimeError("CONFLICT: ...")):
+            with pytest.raises(RuntimeError, match="CONFLICT"):
+                writer.add("new.txt", new_file)
+        assert "new.txt" in writer
+
+
+def test_writer_open_with_prefixes_add_file(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """DataManifestWriter accepts the R1 keyword prefixes, and add() uses them."""
+    checkout_prefix = os.path.join(cleandir2, "checkout")
+    local_cache_prefix = os.path.join(cleandir2, "cache")
+    test_file = os.path.join(cleandir2, "new_file.txt")
+    with open(test_file, "w") as f:
+        f.write("new file content")
+
+    with DataManifestWriter(
+        manifest_fname, checkout_prefix=checkout_prefix, local_cache_prefix=local_cache_prefix
+    ) as writer:
+        assert writer.checkout_prefix == checkout_prefix
+        assert writer.local_cache_prefix == local_cache_prefix
+        writer.add("new_file.txt", test_file)
+        assert os.path.exists(os.path.join(checkout_prefix, "new_file.txt"))

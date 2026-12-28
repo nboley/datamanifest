@@ -728,8 +728,29 @@ location: /home/nathanboley/src/datamanifest`), so a worktree's own `src/` is no
 
 ### 7.4 Benchmark (manual, informational, no gate)
 
-On EFS in the consumer environment: cold-download wall time and peak RSS for a 1 GiB and a 10 GiB object, on HEAD
-(`download_file`) and on 2.0.0. Record `pip show boto3 s3transfer awscrt`.
+`scripts/benchmark_cold_download.py` compares the v1.3.0 path (`download_file`) with the 2.0.0 path
+(`download_fileobj` into `_HashingWriter`, temp file, verify, `os.replace`), with and without md5 hashing. It is
+read-only against S3 and writes only to `--dest`.
+
+Measured 2026-12-28 on the analytics host (16 CPUs, load average 36, so wall times are pessimistic and noisy),
+writing to EFS at `/efs/analytics`, boto3 1.44.18 / s3transfer 0.19.3, no awscrt. Source object:
+`s3://karius-biomarker-data-assets/annotation/gencode/gencode.v39.basic.annotation.protein_coding.gff3`
+(776 MiB, 98-part ETag).
+
+| Path | 1 download, median of 3 | peak RSS | 8 concurrent downloads (6.2 GiB) | peak RSS |
+|---|---|---|---|---|
+| v1.3.0 `download_file` | 8.6 s (90 MiB/s) | 73 MiB | 58.7 s (106 MiB/s) | 309 MiB |
+| 2.0.0, no md5 (`md5sum` empty) | 8.4 s | 142 MiB | — | — |
+| 2.0.0 + md5 | 8.9 s | 139 MiB | 56.4 s (110 MiB/s) | 829 MiB |
+
+Throughput: no regression. The md5 pass costs about 0.3 s per 776 MiB (≈4%) at this transfer rate, and the
+difference is inside run-to-run noise at 8-way concurrency.
+
+Memory: the cost is real and scales with concurrency, not with object size — buffering is bounded by
+`max_in_memory_download_chunks` (10) × `multipart_chunksize` (8 MiB) per download, so a 10 GiB object buffers no
+more than the 776 MiB one. `sync(max_workers=8)` needs roughly 850 MiB resident, against 310 MiB on v1.3.0,
+which matches the §9 item 3 estimate. Deployments with a per-shard memory cap near 1 GiB should lower
+`max_workers` or set `config.max_in_memory_download_chunks` on a `TransferConfig` before upgrading.
 
 ## 8. Scope cuts and follow-ups
 
@@ -764,8 +785,10 @@ Cut from 2.0.0:
     attempt it would still sleep 10-60 s before raising.
 12. After a CONFLICT `RuntimeError` from `_save_to_disk_unlocked`, `_last_known_content` is not updated, so the
     next save from the same writer can report the same conflict again. Behavior predates 2.0.0.
-13. The manual download benchmark (§7.4: throughput and peak RSS on EFS, 1 GiB and 10 GiB objects,
-    `sync(max_workers=8)`, against v1.3.0) has not been run.
+13. The §7.4 benchmark was run on a heavily loaded host and with one 776 MiB object, not the 1 GiB and 10 GiB
+    objects originally planned. Memory is independent of object size (bounded per download by
+    `max_in_memory_download_chunks` × `multipart_chunksize`), so the RSS figures carry over; the wall times are
+    pessimistic. Re-run on a quiet consumer host before relying on the throughput numbers.
 
 ## 9. Residual risks
 
@@ -783,10 +806,12 @@ Cut from 2.0.0:
    and no lock-free design closes the window without a lock.
 3. **Memory.** [Verified] The non-seekable path tags GETs `IN_MEMORY_DOWNLOAD_TAG` (`download.py:226-227`), bounded
    by `max_in_memory_download_chunks=10` × `multipart_chunksize` 8 MiB (`manager.py:57, 67, 273-275`).
-   [Inferred] Up to about 80 MiB per cold download, so about 640 MiB at `max_workers=8`. The benchmark records
-   RSS.
+   [Inferred] Up to about 80 MiB per cold download, so about 640 MiB at `max_workers=8`. [Verified] Measured
+   829 MiB peak RSS for 8 concurrent cold downloads, against 309 MiB on v1.3.0 (§7.4). Cap `max_workers` or
+   `max_in_memory_download_chunks` where a shard's memory limit is near 1 GiB.
 4. **MD5 CPU.** Hashing runs on the single IO thread (ranged path) or the request thread (small path). It can cap
-   throughput on fast EFS. The benchmark shows by how much.
+   throughput on fast EFS. [Verified] At ~90 MiB/s it costs about 4% (§7.4); a link fast enough to outrun MD5
+   would show more.
 5. **Orphaned `.dm-tmp-*`** after a crash, as large as the object. Not swept automatically.
 6. **NFS.** A stale attribute cache can cause a duplicate download (accepted). Replacing a file that another
    client holds open can leave `.nfsXXXX` files.
@@ -838,8 +863,8 @@ Cut from 2.0.0:
   boto3 version floor. Both link-target comparisons (the `exists()` branch and the creator path) now resolve
   symlinks on both sides, so a symlinked cache prefix no longer produces a false `FileMismatchError` for a
   same-target racer.
-- Why not A: the throughput and memory figures are not measured (§7.4 is manual and ungated). No code or test
-  was run for this doc.
+- Why not A: the §7.4 figures come from one loaded host and a single 776 MiB object, not the planned 1 GiB and
+  10 GiB objects on a quiet consumer host. No code or test was run while writing this doc.
 
 ## Review history
 

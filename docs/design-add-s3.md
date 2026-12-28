@@ -801,7 +801,7 @@ def add_s3_main(manifest_fname, key, s3_uri, notes=""):
     dm.add_external(key, s3_uri, notes=notes)
 ```
 
-Note: all existing handlers use direct instantiation (no `with` statement), consistent with how `DataManifestWriter` manages its own file lock lifecycle.
+Note: all existing handlers use direct instantiation (no `with` statement), consistent with how `DataManifestWriter` manages its own file handle lifecycle (it takes no file locks).
 
 ### 7.3 Dispatch branch
 

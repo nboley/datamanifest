@@ -1,6 +1,6 @@
 # Data Manifest
 
-DataManifest is a lightweight tool and python library for storing and versioning collections of bioinformatics data. The design philosophy is that everything should be usable as a file tree, while allowing for syncs to S3, fast checkouts, and data safety through file-system level locks and md5sum verifications.
+DataManifest is a lightweight tool and python library for storing and versioning collections of bioinformatics data. The design philosophy is that everything should be usable as a file tree, while allowing for syncs to S3, fast checkouts, and data safety through atomic file installs, S3 versioning and size/md5sum verifications. DataManifest uses no file locks (see [Concurrency](#concurrency)).
 
 ## Versioning
 
@@ -44,7 +44,7 @@ aws s3api get-bucket-versioning --bucket TEST-DATA-MANIFEST
 ```
 
 ### Run tests to verify the installation
-```pytest --verbose .```
+```pytest --verbose tests/```
 
 ### Populate a Directory with Data
 
@@ -241,6 +241,41 @@ Note that the files in `test_checkout/` and `test_checkout_2/` point to the same
 
 This means that running a checkout on a system with a shared cache is a very inexpensive operation -- it just requires verifying the md5sums and file sizes.  You can use the `--fast` option to make this even faster by skipping verifying the md5sums on checkout (it will still verify that the file sizes match so this is still pretty safe).
 
+`--fast` (`fast=True`) only affects files that are already in the cache. A fresh download is always verified
+while it streams to a temp file next to its final cache path: the size always, and the md5sum whenever the
+record has one, even with `fast=True`. A mismatch raises `FileMismatchError` and leaves nothing in the cache.
+
+#### Opening a manifest without a local config
+
+A manifest in a read-only location (for example, shipped inside a package) can be opened without
+`dm checkout` by passing both locations. No `.local_config` is read or written:
+
+```python
+from datamanifest import DataManifest
+
+with DataManifest("ref.data_manifest.tsv",
+                  checkout_prefix="/scratch/me/ref", local_cache_prefix="/efs/dm_cache") as dm:
+    dm.sync()
+```
+
+Pass both keywords or neither; exactly one raises `ValueError`. Relative paths resolve against the current
+directory. Use `DataManifest` for read-only manifests: `DataManifestWriter` accepts the same keywords but still
+opens the manifest file for writing.
+
+#### Concurrency
+
+DataManifest uses no file locks. Many processes (users, AWS Batch jobs, containers) can sync into one
+shared cache, including on NFS/EFS:
+
+- Cache files are downloaded to a `.dm-tmp-*` temp file next to the final path, verified, and installed with an
+  atomic rename. Concurrent fetches of the same file are safe; the last rename wins with identical content.
+- Checkout symlinks are created or healed atomically. Racers pointed at the same target all succeed; a link that
+  resolves to a different target raises `FileMismatchError`.
+- A crash (e.g. SIGKILL) can leave a `.dm-tmp-*` file behind in the cache or checkout tree. It is safe to delete
+  when no sync is running.
+- Within one process, `DataManifestWriter` serializes manifest saves with a thread lock. Concurrent writers in
+  different processes are detected at save time: the losing writer gets a `.CONFLICT` file and a `RuntimeError`.
+
 One common use case for a shared cache is using docker containers. A shared physical cache can be mounted in multiple docker containers, and then files can be checked out very quickly without needing to actually download or copy data.
 
 ### Adding, Updating, and Deleting files
@@ -363,6 +398,32 @@ print(record.path)  # local symlink to cached file
 ```
 
 External resources are immutable — `update()` and `delete(delete_from_datastore=True)` raise `ValueError`.
+
+#### Bulk changes with `batch()`
+
+Every mutating call rewrites the manifest TSV. For many changes, wrap them in `batch()` to save once:
+
+```python
+with DataManifestWriter("manifest.tsv") as dm:
+    with dm.batch():
+        for key, uri in refs.items():
+            dm.add_external(key, uri)
+```
+
+Inside `batch()`, a mutating call returns before its change is on disk; the outermost block saves once when it
+exits. The save also runs if the block raises, so the changes that succeeded are kept; a failed `add`,
+`update` or `add_external` rolls itself back first. Nested `batch()` blocks save once, at the outermost exit.
+
+#### Exceptions
+
+All exception classes import from the package:
+
+```python
+from datamanifest import FileMismatchError, KeyAlreadyExistsError, MissingLocalConfigError, UnknownKeyError
+```
+
+The full set is `MissingLocalConfigError`, `FileAlreadyExistsError`, `FileMismatchError`, `MissingFileError`,
+`KeyAlreadyExistsError`, `InvalidKey`, `InvalidPrefix` and `UnknownKeyError`.
 
 # Gotchas and Caveats
 

@@ -1,6 +1,7 @@
 import time
 import random
 import threading
+import contextlib
 from typing import Optional, List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import boto3
@@ -1257,6 +1258,8 @@ class DataManifestWriter(DataManifest):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._save_lock = threading.Lock()
+        self._batch_depth = 0
+        self._batch_dirty = False
 
         # Snapshot file content at open time for conflict detection
         self._fp.seek(0)
@@ -1453,7 +1456,28 @@ class DataManifestWriter(DataManifest):
         5. If clean, delete the backup.
         """
         with self._save_lock:
+            if self._batch_depth > 0:
+                self._batch_dirty = True
+                return
             self._save_to_disk_unlocked()
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Defer manifest saves until the outermost batch() exits, then save once.
+
+        The save also runs when the block raises. Inside batch(), a mutating call returns
+        before its change is on disk. The deferral is per instance, not per thread.
+        """
+        with self._save_lock:
+            self._batch_depth += 1
+        try:
+            yield self
+        finally:
+            with self._save_lock:
+                self._batch_depth -= 1
+                if self._batch_depth == 0 and self._batch_dirty:
+                    self._batch_dirty = False
+                    self._save_to_disk_unlocked()
 
     def _save_to_disk_unlocked(self):
         """Internal save implementation. Must be called with _save_lock held."""
@@ -1597,22 +1621,31 @@ class DataManifestWriter(DataManifest):
             if key in self:
                 raise KeyAlreadyExistsError(f"'{key}' is duplicated in '{self.fname}'")
 
+        old_record = self._data.get(key)
         # add the data record into the object (version_id will be set after upload)
         self._data[key] = self._build_new_data_manifest_record(key, fname_to_add, notes)
-        # Add the file to the remote datastore and get the version ID
-        version_id, etag = self._upload_to_s3(key, fname_to_add)
-        # Update the record's remote_uri with the version ID and s3_hash with the ETag
-        old_remote_uri = self._data[key].remote_uri
-        new_remote_uri = dataclasses.replace(old_remote_uri, version_id=version_id)
-        self._data[key] = dataclasses.replace(self._data[key], remote_uri=new_remote_uri, s3_hash=etag)
-        # Copy the file to the local cache
-        self._copy_local_file_to_local_cache(key, fname_to_add)
-        if is_update:
-            # remove the symlink for the old file
-            os.unlink(old_local_path)
-        # Link the file from the local cache to the local datastore
-        self._update_local_checkout(key)
-        # update the data manifest on disk
+        try:
+            # Add the file to the remote datastore and get the version ID
+            version_id, etag = self._upload_to_s3(key, fname_to_add)
+            # Update the record's remote_uri with the version ID and s3_hash with the ETag
+            old_remote_uri = self._data[key].remote_uri
+            new_remote_uri = dataclasses.replace(old_remote_uri, version_id=version_id)
+            self._data[key] = dataclasses.replace(self._data[key], remote_uri=new_remote_uri, s3_hash=etag)
+            # Copy the file to the local cache
+            self._copy_local_file_to_local_cache(key, fname_to_add)
+            if is_update:
+                # remove the symlink for the old file
+                os.unlink(old_local_path)
+            # Link the file from the local cache to the local datastore
+            self._update_local_checkout(key)
+        except BaseException:
+            # Roll back so a later save (e.g. batch()'s finally) never writes a half-built record
+            if is_update:
+                self._data[key] = old_record
+            else:
+                self._data.pop(key, None)
+            raise
+        # update the data manifest on disk (outside the rollback: a CONFLICT here means it is already on disk)
         self._save_to_disk()
 
     def add(self, key, fname_to_add, notes="", exists_ok=False):
@@ -1720,12 +1753,14 @@ class DataManifestWriter(DataManifest):
                 shutil.move(meta["local_path"], cache_path)
                 os.chmod(cache_path, DEFAULT_FILE_PERMISSIONS)
                 self._update_local_checkout(key)
-                self._save_to_disk()
-            except Exception:
+            except BaseException:
+                # Roll back the record; never delete cache_path, which is shared and content-addressed.
+                self._data.pop(key, None)
                 # Clean up temp file if anything fails after download
                 if os.path.exists(meta["local_path"]):
                     os.unlink(meta["local_path"])
                 raise
+            self._save_to_disk()
         else:
             raise ValueError(f"Unsupported URI scheme: {parsed.scheme}")
 

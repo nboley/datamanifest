@@ -33,7 +33,7 @@ Steps:
 
 The sync path is **identical for external and regular records**. The `_update_local_cache()` method (line 392-473) performs the download:
 
-1. Takes a lock on the local cache path
+1. (No lock is taken; datamanifest uses no file locks.)
 2. Optionally calls `_check_remote_etag(key)` for unversioned external records (line 429)
 3. If file doesn't exist locally, downloads via boto3:
    ```python

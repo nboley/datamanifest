@@ -2181,6 +2181,7 @@ def test_build_datastore_suffix_rejects_empty_hash():
 # HTTP External Resource Tests
 # ---------------------------------------------------------------------------
 
+import dataclasses
 import hashlib
 import http.client
 import io
@@ -2736,6 +2737,17 @@ def test_all_exceptions_exported():
         assert getattr(datamanifest, name) is cls, name
 
 
+def test_changelog_version_matches_pyproject():
+    """The first `## [x.y.z]` heading in CHANGELOG.md equals the pyproject.toml version."""
+    import re
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "pyproject.toml")) as f:
+        pyproject_version = re.search(r'^version = "([^"]+)"', f.read(), re.M).group(1)
+    with open(os.path.join(root, "CHANGELOG.md")) as f:
+        changelog_version = re.search(r"^## \[([^\]]+)\]", f.read(), re.M).group(1)
+    assert changelog_version == pyproject_version
+
+
 def test_open_with_prefixes_from_read_only_dir(manifest_fname, cleandir2):
     """A manifest in a read-only dir with no .local_config opens and syncs with explicit prefixes."""
     ro_dir = os.path.join(cleandir2, "ro")
@@ -2819,6 +2831,146 @@ def test_init_closes_fp_on_prefix_error(cleandir):
 
     assert opened, "test did not observe the manifest being opened"
     assert opened[0].closed, "self._fp was left open after __init__ raised"
+
+
+def _add_http_externals(dm, mock_urlopen, n):
+    mock_urlopen.side_effect = lambda *a, **kw: _mock_http_response(b"batch content", etag='"b"')
+    for i in range(n):
+        dm.add_external(f"batch/f{i}.txt", f"https://example.com/f{i}.txt")
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_add_external_saves_once(mock_urlopen, cleandir):
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with dm.batch():
+                _add_http_externals(dm, mock_urlopen, 20)
+                assert spy.call_count == 0
+            assert spy.call_count == 1
+    with DataManifest(manifest_path) as dm:
+        assert len(dm) == 20
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_nested_saves_once(mock_urlopen, cleandir):
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with dm.batch():
+                _add_http_externals(dm, mock_urlopen, 2)
+                with dm.batch():
+                    dm.add_external("batch/inner.txt", "https://example.com/inner.txt")
+                assert spy.call_count == 0
+            assert spy.call_count == 1
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_saves_on_exception(mock_urlopen, cleandir):
+    """The exception propagates, and the mutation made before it is still saved once."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            with pytest.raises(RuntimeError, match="boom"):
+                with dm.batch():
+                    _add_http_externals(dm, mock_urlopen, 1)
+                    raise RuntimeError("boom")
+            assert spy.call_count == 1
+    with DataManifest(manifest_path) as dm:
+        assert "batch/f0.txt" in dm
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_no_batch_saves_per_mutation(mock_urlopen, cleandir):
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            _add_http_externals(dm, mock_urlopen, 3)
+            assert spy.call_count == 3
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_sync_backfill_saves_once(mock_urlopen, cleandir):
+    """Writer sync() backfilling several md5sums inside batch() saves once."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        _add_http_externals(dm, mock_urlopen, 3)
+        for key in dm.keys():
+            dm._data[key] = dataclasses.replace(dm._data[key], md5sum="")
+        with patch.object(DataManifest, "sync_record", lambda self, key, **kw: self._data[key]):
+            with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+                with dm.batch():
+                    dm.sync()
+                assert spy.call_count == 1
+        assert all(dm._data[key].md5sum for key in dm.keys())
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_add_external_http_rollback_in_batch(mock_urlopen, cleandir):
+    """A failed HTTP add_external inside batch() is not persisted by the finally-save."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with dm.batch():
+            _add_http_externals(dm, mock_urlopen, 1)
+            with patch.object(dm, "_update_local_checkout", side_effect=OSError("link failed")):
+                with pytest.raises(OSError, match="link failed"):
+                    dm.add_external("batch/bad.txt", "https://example.com/bad.txt")
+            assert "batch/bad.txt" not in dm
+    with DataManifest(manifest_path) as dm:
+        assert "batch/f0.txt" in dm
+        assert "batch/bad.txt" not in dm
+
+
+def test_add_rollback_in_batch(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """A failed add inside batch() leaves a manifest that reopens without the failed key."""
+    good = os.path.join(cleandir2, "good.txt")
+    bad = os.path.join(cleandir2, "bad.txt")
+    for path in (good, bad):
+        with open(path, "w") as f:
+            f.write(path)
+
+    with DataManifestWriter(manifest_fname) as writer:
+        real_upload = writer._upload_to_s3
+
+        def upload(key, fname):
+            if key == "bad.txt":
+                raise KeyboardInterrupt
+            return real_upload(key, fname)
+
+        with patch.object(writer, "_upload_to_s3", side_effect=upload):
+            with pytest.raises(KeyboardInterrupt):
+                with writer.batch():
+                    writer.add("good.txt", good)
+                    writer.add("bad.txt", bad)
+
+    with DataManifest(manifest_fname) as dm:
+        assert "good.txt" in dm
+        assert "bad.txt" not in dm
+
+
+def test_update_rollback_in_batch(manifest_fname, cleandir2, check_s3_bucket_versioning):
+    """A failed update inside batch() keeps the prior record and the old checkout link."""
+    key = "eight_As.txt"
+    with DataManifest(manifest_fname) as dm:
+        old = dm.get(key, validate=False)
+        old_target = os.path.realpath(old.path)
+    new_file = os.path.join(cleandir2, "new.txt")
+    with open(new_file, "w") as f:
+        f.write("B" * 8)
+
+    with DataManifestWriter(manifest_fname) as writer:
+        with patch.object(writer, "_upload_to_s3", side_effect=RuntimeError("upload failed")):
+            with pytest.raises(RuntimeError, match="upload failed"):
+                with writer.batch():
+                    writer._save_to_disk()  # mark the batch dirty so the finally-save runs
+                    writer.update(key, new_file)
+
+    with DataManifest(manifest_fname) as dm:
+        record = dm.get(key, validate=False)
+        assert record.s3_version_id == old.s3_version_id
+        assert record.md5sum == old.md5sum
+        assert os.path.realpath(record.path) == old_target
+        assert os.path.exists(record.path)
 
 
 def test_writer_open_with_prefixes_add_file(manifest_fname, cleandir2, check_s3_bucket_versioning):

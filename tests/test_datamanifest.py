@@ -3,8 +3,6 @@ import shutil
 import subprocess
 import tempfile
 
-from urllib.parse import urlparse
-
 import boto3
 import botocore
 import pytest
@@ -31,6 +29,15 @@ from datamanifest.datamanifest import (
 
 from contextlib import contextmanager
 
+from s3_helpers import (
+    RUN_PREFIX,
+    S3_TEST_BUCKET,
+    _purge_versions,
+    mark_s3_touched,
+    purge_s3_prefix,
+    run_s3_uri,
+)
+
 @contextmanager
 def environment_variables(**kwargs):
     old_env_vars = {key: os.environ.get(key) for key in kwargs if key in os.environ}
@@ -41,23 +48,6 @@ def environment_variables(**kwargs):
         for key in kwargs:
             del os.environ[key]
         os.environ.update(old_env_vars)
-
-
-def _find_current_git_hash():
-    try:
-        res = subprocess.run(
-            "git rev-parse --verify HEAD",
-            shell=True,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        rv = res.stdout.strip().decode()
-        if len(rv) == 0:
-            rv = random_string(16)
-    except subprocess.CalledProcessError:
-        rv = random_string(16)
-    return rv
 
 
 def _find_current_git_branch():
@@ -77,9 +67,6 @@ def _find_current_git_branch():
     return rv
 
 
-S3_TEST_BUCKET = "karius-biomarker-data-assets"
-S3_TEST_BASE_PATH = "test/datamanifest"
-GIT_HASH = _find_current_git_hash()
 GIT_BRANCH = _find_current_git_branch()
 
 
@@ -91,6 +78,7 @@ def check_s3_bucket_versioning():
     - The bucket doesn't have versioning enabled
     - We can't check versioning (e.g., no permissions)
     """
+    mark_s3_touched()
     try:
         versioning_enabled = _check_s3_versioning_enabled(S3_TEST_BUCKET)
         if not versioning_enabled:
@@ -150,26 +138,6 @@ def s3_uri_exists(remote_path):
         return True
 
 
-def _purge_versions(bucket_name, prefix):
-    """Delete every object version and delete marker under a prefix.
-
-    The test bucket has versioning enabled (DataManifest requires it), so
-    .objects.filter().delete() and client.delete_object() are not enough: they
-    only remove the *current* version of a key, leaving every noncurrent
-    version behind and adding a delete marker on top. That residue is
-    invisible to `aws s3 ls` and grows without bound across runs.
-    .object_versions covers versions and delete markers both.
-    """
-    bucket = boto3.resource("s3").Bucket(bucket_name)
-    bucket.object_versions.filter(Prefix=prefix).delete()
-
-
-def purge_s3_prefix(uri):
-    """Delete everything under a test datastore URI, including old versions."""
-    parsed = urlparse(uri)
-    _purge_versions(parsed.netloc, parsed.path.lstrip("/"))
-
-
 def purge_s3_key(bucket_name, key):
     """Delete a single object and all of its versions."""
     _purge_versions(bucket_name, key)
@@ -210,10 +178,7 @@ def manifest_fname(cleandir, check_s3_bucket_versioning):
     # or docker mounts.
     os.chmod(local_cache_prefix, DEFAULT_FOLDER_PERMISSIONS)
 
-    if S3_TEST_BASE_PATH:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-{random_string(16)}"
-    else:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{GIT_HASH}-{random_string(16)}"
+    remote_datastore_uri = run_s3_uri("datastore")
 
     manifest = DataManifestWriter.new(
         manifest_fname,
@@ -256,10 +221,7 @@ def test_new_dm_on_class_init(cleandir, check_s3_bucket_versioning, s3_cleanup):
     # or docker mounts.
     os.chmod(local_cache_prefix, DEFAULT_FOLDER_PERMISSIONS)
 
-    if S3_TEST_BASE_PATH:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-{random_string(16)}"
-    else:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{GIT_HASH}-{random_string(16)}"
+    remote_datastore_uri = run_s3_uri("datastore")
     s3_cleanup(remote_datastore_uri)
 
     with DataManifestWriter.new(
@@ -1274,10 +1236,7 @@ def test_v2_to_v3_upgrade_on_write(cleandir, check_s3_bucket_versioning, s3_clea
 
     checkout_prefix = os.path.normpath(os.path.join(cleandir, "./checkout"))
 
-    if S3_TEST_BASE_PATH:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-{random_string(16)}"
-    else:
-        remote_datastore_uri = f"s3://{S3_TEST_BUCKET}/{GIT_HASH}-{random_string(16)}"
+    remote_datastore_uri = run_s3_uri("datastore")
     s3_cleanup(remote_datastore_uri)
 
     # Create a v3 manifest with one file, then downgrade it to v2 format on disk
@@ -1406,7 +1365,7 @@ def test_add_external_sync_multipart(manifest_fname, cleandir2, check_s3_bucket_
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    multipart_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/multipart_test.bin"
+    multipart_key = f"{RUN_PREFIX}{random_string(16)}/multipart_test.bin"
     test_content = b"X" * 100
     test_file = os.path.join(cleandir2, "multipart_test.bin")
     with open(test_file, "wb") as f:
@@ -1447,7 +1406,7 @@ def test_add_external_resync_multipart(manifest_fname, cleandir2, check_s3_bucke
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    multipart_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/resync_test.bin"
+    multipart_key = f"{RUN_PREFIX}{random_string(16)}/resync_test.bin"
     test_content = b"Y" * 50
     test_file = os.path.join(cleandir2, "resync_test.bin")
     with open(test_file, "wb") as f:
@@ -1508,7 +1467,7 @@ def test_add_external_validate_post_sync_multipart(manifest_fname, cleandir2, ch
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    multipart_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/validate_mp.bin"
+    multipart_key = f"{RUN_PREFIX}{random_string(16)}/validate_mp.bin"
     test_file = os.path.join(cleandir2, "validate_mp.bin")
     with open(test_file, "wb") as f:
         f.write(b"Z" * 75)
@@ -1819,7 +1778,7 @@ def test_etag_check_detects_replaced_file(manifest_fname, cleandir2, check_s3_bu
         manifest_path = dm.fname
 
     # Upload a file so we have a real S3 object to point at
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/replaceable.txt"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/replaceable.txt"
     test_file = os.path.join(cleandir2, "replaceable.txt")
     with open(test_file, "w") as f:
         f.write("original content")
@@ -1879,7 +1838,7 @@ def test_skip_remote_check_flag_bypasses_etag(manifest_fname, cleandir2, check_s
         bucket_name = record.remote_uri.bucket
         manifest_path = dm.fname
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/skip_check.txt"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/skip_check.txt"
     test_file = os.path.join(cleandir2, "skip_check.txt")
     with open(test_file, "w") as f:
         f.write("skip check content")
@@ -1916,7 +1875,7 @@ def test_etag_check_on_resync_cached(manifest_fname, cleandir2, check_s3_bucket_
         bucket_name = record.remote_uri.bucket
         manifest_path = dm.fname
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/cached_drift.txt"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/cached_drift.txt"
     test_file = os.path.join(cleandir2, "cached_drift.txt")
     with open(test_file, "w") as f:
         f.write("cached content")
@@ -1959,7 +1918,7 @@ def test_md5sum_backfill_on_writer_sync(manifest_fname, cleandir2, check_s3_buck
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/backfill_test.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/backfill_test.bin"
     # File must be larger than multipart_chunksize to actually produce a multipart upload
     test_content = b"B" * (6 * 1024 * 1024)  # 6 MB
     test_file = os.path.join(cleandir2, "backfill_test.bin")
@@ -2005,7 +1964,7 @@ def test_md5sum_backfill_idempotent(manifest_fname, cleandir2, check_s3_bucket_v
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/idempotent_test.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/idempotent_test.bin"
     test_content = b"I" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "idempotent_test.bin")
     with open(test_file, "wb") as f:
@@ -2045,7 +2004,7 @@ def test_reader_sync_does_not_backfill(manifest_fname, cleandir2, check_s3_bucke
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/no_backfill.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/no_backfill.bin"
     test_content = b"N" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "no_backfill.bin")
     with open(test_file, "wb") as f:
@@ -2079,7 +2038,7 @@ def test_md5sum_backfill_enables_full_validate(manifest_fname, cleandir2, check_
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/validate_after_backfill.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/validate_after_backfill.bin"
     test_content = b"V" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "validate_after_backfill.bin")
     with open(test_file, "wb") as f:
@@ -2118,7 +2077,7 @@ def test_sync_main_auto_upgrade_to_writer(manifest_fname, cleandir2, check_s3_bu
         record = dm.get("eight_As.txt", validate=False)
         bucket_name = record.remote_uri.bucket
 
-    ext_key = f"test/datamanifest/{GIT_HASH}-{random_string(16)}/sync_main_test.bin"
+    ext_key = f"{RUN_PREFIX}{random_string(16)}/sync_main_test.bin"
     test_content = b"S" * (6 * 1024 * 1024)  # 6 MB to force multipart
     test_file = os.path.join(cleandir2, "sync_main_test.bin")
     with open(test_file, "wb") as f:
@@ -2680,3 +2639,97 @@ def test_add_external_s3_uri_backward_compat(mock_urlopen, cleandir):
     assert record.source_uri == "https://example.com/compat.txt"
     assert record.md5sum == hashlib.md5(content).hexdigest()
     dm.close()
+
+
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_add_external_rejects_unknown_kwargs(mock_urlopen, cleandir):
+    """Test: add_external raises TypeError for a misspelled keyword instead of ignoring it."""
+    mock_urlopen.return_value = _mock_http_response(b"content", etag='"x"')
+    manifest_path = _make_http_manifest(cleandir)
+    dm = DataManifestWriter(manifest_path)
+    with pytest.raises(TypeError):
+        dm.add_external("test/typo.txt", "https://example.com/typo.txt", nots="x")
+    assert "test/typo.txt" not in dm
+    mock_urlopen.assert_not_called()
+    dm.close()
+
+
+def test_all_exceptions_exported():
+    """Every public exception class in datamanifest.datamanifest is exported from the package."""
+    import inspect
+    import datamanifest
+    import datamanifest.datamanifest as dm_module
+
+    exceptions = {
+        name: cls for name, cls in inspect.getmembers(dm_module, inspect.isclass)
+        if issubclass(cls, BaseException) and cls.__module__ == dm_module.__name__ and not name.startswith("_")
+    }
+    assert exceptions, "expected at least one exception class"
+    for name, cls in exceptions.items():
+        assert name in datamanifest.__all__, name
+        assert getattr(datamanifest, name) is cls, name
+
+
+def test_open_with_prefixes_from_read_only_dir(manifest_fname, cleandir2):
+    """A manifest in a read-only dir with no .local_config opens and syncs with explicit prefixes."""
+    ro_dir = os.path.join(cleandir2, "ro")
+    os.makedirs(ro_dir)
+    ro_manifest = os.path.join(ro_dir, os.path.basename(manifest_fname))
+    shutil.copyfile(manifest_fname, ro_manifest)
+    checkout_prefix = os.path.join(cleandir2, "checkout")
+    local_cache_prefix = os.path.join(cleandir2, "cache")
+
+    orig_mode = os.stat(ro_dir).st_mode
+    os.chmod(ro_manifest, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        before = sorted(os.listdir(ro_dir))
+        with DataManifest(
+            ro_manifest, checkout_prefix=checkout_prefix, local_cache_prefix=local_cache_prefix
+        ) as dm:
+            dm.sync()
+            assert dm.checkout_prefix == checkout_prefix
+            assert dm.local_cache_prefix == local_cache_prefix
+            for key in dm.keys():
+                assert os.path.exists(os.path.join(checkout_prefix, key))
+        after = sorted(os.listdir(ro_dir))
+        # root bypasses directory permissions, so only the listing check is meaningful then
+        if os.geteuid() != 0:
+            assert not os.access(ro_dir, os.W_OK)
+        assert after == before == [os.path.basename(ro_manifest)]
+    finally:
+        os.chmod(ro_dir, orig_mode)
+
+
+def test_open_with_prefixes_ignores_local_config(manifest_fname, cleandir2):
+    """Explicit prefixes win over an existing .local_config."""
+    checkout_prefix = os.path.join(cleandir2, "checkout")
+    local_cache_prefix = os.path.join(cleandir2, "cache")
+    with DataManifest(manifest_fname, checkout_prefix=checkout_prefix, local_cache_prefix=local_cache_prefix) as dm:
+        assert dm.checkout_prefix == checkout_prefix
+        assert dm.local_cache_prefix == local_cache_prefix
+        assert os.path.isdir(checkout_prefix)
+        assert os.path.isdir(local_cache_prefix)
+
+
+def _write_bare_manifest(dirname):
+    manifest_path = os.path.join(dirname, "bare.data_manifest.tsv")
+    with open(manifest_path, "w") as f:
+        f.write(f"#MANIFEST_VERSION={MANIFEST_VERSION}\n")
+        f.write("#REMOTE_DATA_MIRROR_URI=s3://bucket/path\n")
+        f.write("#LOCAL_CACHE_PATH_SUFFIX=./cache/\n")
+        f.write("key\ts3_version_id\tmd5sum\ts3_hash\tsize\tsource_uri\tnotes\n")
+    return manifest_path
+
+
+@pytest.mark.parametrize("kwargs", [{"checkout_prefix": "co"}, {"local_cache_prefix": "cache"}])
+def test_open_with_one_prefix_raises(cleandir, kwargs):
+    manifest_path = _write_bare_manifest(cleandir)
+    with pytest.raises(ValueError, match="must be given together"):
+        DataManifest(manifest_path, **kwargs)
+
+
+def test_missing_local_config_hint_mentions_keywords(cleandir):
+    manifest_path = _write_bare_manifest(cleandir)
+    with pytest.raises(MissingLocalConfigError, match="pass checkout_prefix= and local_cache_prefix="):
+        DataManifest(manifest_path)

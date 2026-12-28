@@ -13,23 +13,20 @@ from datamanifest.datamanifest import (
     DataManifest,
     DataManifestWriter,
     DEFAULT_FOLDER_PERMISSIONS,
-    random_string,
     _check_s3_versioning_enabled,
 )
-from test_datamanifest import (
-    purge_s3_prefix,
+from s3_helpers import (
     S3_TEST_BUCKET,
-    S3_TEST_BASE_PATH,
-    _find_current_git_hash,
+    mark_s3_touched,
+    purge_s3_prefix,
+    run_s3_uri,
 )
-
-
-GIT_HASH = _find_current_git_hash()
 
 
 @pytest.fixture(scope="session")
 def check_s3():
     """Verify S3 bucket is accessible and versioned."""
+    mark_s3_touched()
     try:
         _check_s3_versioning_enabled(S3_TEST_BUCKET)
     except Exception as e:
@@ -55,7 +52,7 @@ def s3_cleanup():
 @pytest.fixture()
 def parallel_manifest(cleandir, check_s3, s3_cleanup):
     """Create a manifest with 5 files for parallel sync testing."""
-    remote_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-parallel-{random_string(16)}"
+    remote_uri = run_s3_uri("parallel")
     s3_cleanup(remote_uri)
 
     cache = os.path.join(cleandir, "cache")
@@ -125,7 +122,7 @@ def test_parallel_sync_single_worker(parallel_manifest, cleandir):
 
 def test_parallel_sync_error_collection(cleandir, check_s3, s3_cleanup):
     """When multiple records fail, all errors should be collected in a single RuntimeError."""
-    remote_uri = f"s3://{S3_TEST_BUCKET}/{S3_TEST_BASE_PATH}/{GIT_HASH}-errors-{random_string(16)}"
+    remote_uri = run_s3_uri("errors")
     s3_cleanup(remote_uri)
 
     cache = os.path.join(cleandir, "cache")

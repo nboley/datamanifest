@@ -129,6 +129,14 @@ class TestSyncKeys:
         assert sorted(synced_keys) == ["alpha/one.txt", "beta/four.txt"]
         dm.close()
 
+    def test_sync_keys_duplicates_synced_once(self, tmpdir):
+        manifest_path = _create_test_manifest(tmpdir)
+        dm = DataManifest(manifest_path)
+        with patch.object(dm, 'sync_record') as mock_sync_record:
+            dm.sync(keys=["alpha/one.txt", "alpha/one.txt", "alpha/one.txt"])
+        assert mock_sync_record.call_count == 1
+        dm.close()
+
     def test_sync_keys_unknown_key_raises(self, tmpdir):
         manifest_path = _create_test_manifest(tmpdir)
         dm = DataManifest(manifest_path)

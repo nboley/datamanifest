@@ -683,9 +683,9 @@ class DataManifest:
                     key, val = parts
                     config[key.strip()] = val.strip()
         except FileNotFoundError:
-            raise MissingLocalConfigError(f"Could not find a local config file at '{cls.local_config_path(manifest_path)}'\nHint: You probably need to run checkout.")
+            raise MissingLocalConfigError(f"Could not find a local config file at '{cls.local_config_path(manifest_path)}'\nHint: You probably need to run checkout, or pass checkout_prefix= and local_cache_prefix= to DataManifest().")
         except OSError as e:
-            raise MissingLocalConfigError(f"Could not read local config file at '{cls.local_config_path(manifest_path)}': {e}\nHint: You probably need to run checkout.")
+            raise MissingLocalConfigError(f"Could not read local config file at '{cls.local_config_path(manifest_path)}': {e}\nHint: You probably need to run checkout, or pass checkout_prefix= and local_cache_prefix= to DataManifest().")
         
         # validate version (after successfully reading the file)
         if "MANIFEST_VERSION" not in config:
@@ -823,7 +823,23 @@ class DataManifest:
 
         return data
 
-    def __init__(self, manifest_fname):
+    def __init__(self, manifest_fname, *, checkout_prefix=None, local_cache_prefix=None):
+        """Open a data manifest.
+
+        By default the checkout and cache locations come from the `.local_config` file
+        that `checkout()` writes beside the manifest. Pass both `checkout_prefix` and
+        `local_cache_prefix` to open a manifest without a `.local_config` (e.g. from a
+        read-only location); the config file is then not read even if it exists, and
+        nothing is written beside the manifest. Use `DataManifest` for read-only
+        manifests: `DataManifestWriter` still opens the manifest for writing.
+
+        Both keywords or neither must be given. This is intentionally stricter than
+        `checkout()`, where `local_cache_prefix` may fall back to LOCAL_DATA_MIRROR_PATH
+        or a tmp directory. A relative prefix resolves against the cwd. Keyword values
+        are validated and created if missing; values read from `.local_config` are not.
+        """
+        if (checkout_prefix is None) != (local_cache_prefix is None):
+            raise ValueError("checkout_prefix and local_cache_prefix must be given together")
         self.fname = manifest_fname
         self._fp = open(manifest_fname, "r")
 
@@ -842,17 +858,21 @@ class DataManifest:
 
         self.local_cache_path_suffix = manifest_config["LOCAL_CACHE_PATH_SUFFIX"]
 
-        # the local config file should be written by a call to checkout
-        local_config = self._read_local_config(manifest_fname)
-        try:
-            self.checkout_prefix = local_config['CHECKOUT_PREFIX']
-        except KeyError:
-            raise MissingLocalConfigError(f"CHECKOUT_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
+        if checkout_prefix is not None:
+            self.checkout_prefix = self._init_checkout_prefix(checkout_prefix)
+            self.local_cache_prefix = self._init_local_cache(local_cache_prefix, self.local_cache_path_suffix)
+        else:
+            # the local config file should be written by a call to checkout
+            local_config = self._read_local_config(manifest_fname)
+            try:
+                self.checkout_prefix = local_config['CHECKOUT_PREFIX']
+            except KeyError:
+                raise MissingLocalConfigError(f"CHECKOUT_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
 
-        try:
-            self.local_cache_prefix = local_config['LOCAL_CACHE_PREFIX']
-        except KeyError:
-            raise MissingLocalConfigError(f"LOCAL_CACHE_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
+            try:
+                self.local_cache_prefix = local_config['LOCAL_CACHE_PREFIX']
+            except KeyError:
+                raise MissingLocalConfigError(f"LOCAL_CACHE_PREFIX not present in the local config file '{self.local_config_path(manifest_fname)}\nHint: May need to checkout again.'")
 
         self._etag_drift_keys = set()
         self._data = self._read_records(header_offset)
@@ -1003,7 +1023,7 @@ class DataManifest:
         if keys is None:
             target_keys = list(self.keys())
         else:
-            target_keys = list(keys)
+            target_keys = list(dict.fromkeys(keys))
             unknown = set(target_keys) - set(self._data.keys())
             if unknown:
                 sample = sorted(unknown)[:10]
@@ -1532,7 +1552,7 @@ class DataManifestWriter(DataManifest):
                 self._data[key], fname_to_add, check_md5sum=False
             )
 
-    def add_external(self, key, uri=None, notes="", **kwargs):
+    def add_external(self, key, uri=None, notes="", *, s3_uri=None):
         """Add an external resource to the manifest.
 
         Supports S3 (s3://), HTTP (http://), and HTTPS (https://) URIs.
@@ -1540,13 +1560,13 @@ class DataManifestWriter(DataManifest):
         For HTTP(S): downloads the full file to compute md5 content pin.
         """
         # Backward compatibility: accept s3_uri= as keyword arg
-        if uri is None and "s3_uri" in kwargs:
+        if uri is None and s3_uri is not None:
             import warnings
             warnings.warn(
                 "add_external(s3_uri=...) is deprecated, use uri=... instead",
                 DeprecationWarning, stacklevel=2,
             )
-            uri = kwargs.pop("s3_uri")
+            uri = s3_uri
         if uri is None:
             raise TypeError("add_external() missing required argument: 'uri'")
 

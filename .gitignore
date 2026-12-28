@@ -119,3 +119,7 @@ output/
 work/
 *.conda
 *.tar.bz2
+
+# Agent coordination scratch files
+COORDINATION.*
+STATUS.*

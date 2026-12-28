@@ -26,11 +26,11 @@ from s3_helpers import (
 @pytest.fixture(scope="session")
 def check_s3():
     """Verify S3 bucket is accessible and versioned."""
-    mark_s3_touched()
     try:
         _check_s3_versioning_enabled(S3_TEST_BUCKET)
     except Exception as e:
         pytest.skip(f"S3 bucket not available: {e}")
+    mark_s3_touched()
 
 
 @pytest.fixture()

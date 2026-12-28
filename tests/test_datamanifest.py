@@ -78,7 +78,6 @@ def check_s3_bucket_versioning():
     - The bucket doesn't have versioning enabled
     - We can't check versioning (e.g., no permissions)
     """
-    mark_s3_touched()
     try:
         versioning_enabled = _check_s3_versioning_enabled(S3_TEST_BUCKET)
         if not versioning_enabled:
@@ -96,6 +95,8 @@ def check_s3_bucket_versioning():
             f"Error checking S3 bucket versioning for '{S3_TEST_BUCKET}': {e}. "
             f"Please ensure the bucket exists and you have the necessary permissions."
         )
+    # only after the check passes: a run that cannot reach S3 writes nothing and must not purge
+    mark_s3_touched()
 
 
 @pytest.fixture()

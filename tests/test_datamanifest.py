@@ -2901,6 +2901,25 @@ def test_batch_save_failure_chains_original_exception(mock_urlopen, cleandir):
             assert spy.call_count == 1
 
 
+@patch("datamanifest.datamanifest.urllib.request.urlopen")
+def test_batch_dirty_survives_failed_final_save(mock_urlopen, cleandir):
+    """A failed final save in batch()'s finally leaves _batch_dirty True, so the mutation
+    is not lost: a later save attempt still writes it."""
+    manifest_path = _make_http_manifest(cleandir)
+    with DataManifestWriter(manifest_path) as dm:
+        with patch.object(dm, "_save_to_disk_unlocked", side_effect=OSError("save failed")):
+            with pytest.raises(OSError, match="save failed"):
+                with dm.batch():
+                    _add_http_externals(dm, mock_urlopen, 1)
+        assert dm._batch_depth == 0
+        assert dm._batch_dirty is True
+        with patch.object(dm, "_save_to_disk_unlocked", wraps=dm._save_to_disk_unlocked) as spy:
+            dm._save_to_disk()
+            assert spy.call_count == 1
+    with DataManifest(manifest_path) as dm:
+        assert "batch/f0.txt" in dm
+
+
 def test_batch_exception_before_mutation_does_not_save(cleandir):
     """A raise inside batch() with no prior mutation must not trigger a save."""
     manifest_path = _make_http_manifest(cleandir)

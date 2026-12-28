@@ -36,6 +36,8 @@
 - Downloaded cache files and healed checkout symlinks are installed from a `.dm-tmp-*` temp file created next
   to the final path. A crash can leave one behind in the cache or checkout tree; it is safe to delete when no
   sync is running.
+- An HTTP cold download whose content changed length now raises `FileMismatchError` with "Size mismatch"
+  instead of "MD5 mismatch". Callers matching the message text should match `FileMismatchError` instead.
 
 ### Fixed
 - Concurrent cold fetches of one key no longer fail with "already exists (this is unexpected)".

@@ -1476,8 +1476,8 @@ class DataManifestWriter(DataManifest):
             with self._save_lock:
                 self._batch_depth -= 1
                 if self._batch_depth == 0 and self._batch_dirty:
-                    self._batch_dirty = False
                     self._save_to_disk_unlocked()
+                    self._batch_dirty = False
 
     def _save_to_disk_unlocked(self):
         """Internal save implementation. Must be called with _save_lock held."""

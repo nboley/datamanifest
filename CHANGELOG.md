@@ -32,9 +32,10 @@
   client boto3 may otherwise pick on supported EC2 instance types. No new boto3 requirement: the attribute is a
   no-op on boto3 versions with no CRT support.
 - Cold S3 downloads buffer up to about 80 MiB in memory per in-flight object (10 chunks of the 8 MiB
-  multipart chunk size), to get ordered writes without seeking. Measured peak RSS for 8 concurrent cold
-  downloads is 829 MiB, against 309 MiB in 1.3.0; throughput is unchanged. Lower `sync(max_workers=...)` where
-  a process has a memory cap near 1 GiB. See `scripts/benchmark_cold_download.py`.
+  multipart chunk size), to get ordered writes without seeking. The ceiling is per download, not per byte: a
+  60 GiB object peaks at 187 MiB resident, while 8 concurrent downloads need 784 MiB against 276 MiB in 1.3.0.
+  Throughput is unchanged (MD5 costs about 3%). Lower `sync(max_workers=...)` where a process has a memory cap
+  near 1 GiB. See `scripts/benchmark_cold_download.py`.
 - Downloaded cache files and healed checkout symlinks are installed from a `.dm-tmp-*` temp file created next
   to the final path. A crash can leave one behind in the cache or checkout tree; it is safe to delete when no
   sync is running.

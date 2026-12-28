@@ -732,25 +732,32 @@ location: /home/nathanboley/src/datamanifest`), so a worktree's own `src/` is no
 (`download_fileobj` into `_HashingWriter`, temp file, verify, `os.replace`), with and without md5 hashing. It is
 read-only against S3 and writes only to `--dest`.
 
-Measured 2026-12-28 on the analytics host (16 CPUs, load average 36, so wall times are pessimistic and noisy),
-writing to EFS at `/efs/analytics`, boto3 1.44.18 / s3transfer 0.19.3, no awscrt. Source object:
-`s3://karius-biomarker-data-assets/annotation/gencode/gencode.v39.basic.annotation.protein_coding.gff3`
-(776 MiB, 98-part ETag).
+Measured 2026-12-28 on an idle AWS Batch m5 instance (16 vCPU, 61 GiB), writing to EFS at `/efs/analytics`,
+boto3 1.43.7 / s3transfer 0.17.0, no awscrt. Objects, both in `s3://karius-biomarker-data-assets`:
+`annotation/gencode/gencode.v39.basic.annotation.protein_coding.gff3` (776 MiB, 98-part ETag) and
+`annotation/JASPAR2024_hg38.bb` (60 GiB, 7699-part ETag).
 
-| Path | 1 download, median of 3 | peak RSS | 8 concurrent downloads (6.2 GiB) | peak RSS |
-|---|---|---|---|---|
-| v1.3.0 `download_file` | 8.6 s (90 MiB/s) | 73 MiB | 58.7 s (106 MiB/s) | 309 MiB |
-| 2.0.0, no md5 (`md5sum` empty) | 8.4 s | 142 MiB | — | — |
-| 2.0.0 + md5 | 8.9 s | 139 MiB | 56.4 s (110 MiB/s) | 829 MiB |
+| Path | 776 MiB, median of 3 | peak RSS | 8 concurrent (6.2 GiB) | peak RSS | 60 GiB, 1 run | peak RSS |
+|---|---|---|---|---|---|---|
+| v1.3.0 `download_file` | 6.5 s (119 MiB/s) | 80 MiB | 56.6 s (110 MiB/s) | 276 MiB | 393 s (157 MiB/s) | 141 MiB |
+| 2.0.0, no md5 (`md5sum` empty) | 6.1 s | 143 MiB | — | — | — | — |
+| 2.0.0 + md5 | 6.7 s | 152 MiB | 58.1 s (107 MiB/s) | 784 MiB | 403 s (153 MiB/s) | 187 MiB |
 
-Throughput: no regression. The md5 pass costs about 0.3 s per 776 MiB (≈4%) at this transfer rate, and the
-difference is inside run-to-run noise at 8-way concurrency.
+Throughput: no regression. The md5 pass costs ≈3% (0.2 s per 776 MiB, 10 s per 60 GiB), inside run-to-run
+noise. A link faster than MD5 would show more.
 
-Memory: the cost is real and scales with concurrency, not with object size — buffering is bounded by
-`max_in_memory_download_chunks` (10) × `multipart_chunksize` (8 MiB) per download, so a 10 GiB object buffers no
-more than the 776 MiB one. `sync(max_workers=8)` needs roughly 850 MiB resident, against 310 MiB on v1.3.0,
-which matches the §9 item 3 estimate. Deployments with a per-shard memory cap near 1 GiB should lower
+Memory scales with concurrency, not with object size: buffering is bounded by `max_in_memory_download_chunks`
+(10) × `multipart_chunksize` (8 MiB) per download, so the 60 GiB object peaks at 187 MiB — 46 MiB above the
+v1.3.0 path — while 8 concurrent 776 MiB downloads need 784 MiB against 276 MiB. `sync(max_workers=8)`
+therefore wants roughly 800 MiB resident. Deployments with a per-shard memory cap near 1 GiB should lower
 `max_workers` or set `config.max_in_memory_download_chunks` on a `TransferConfig` before upgrading.
+
+The 776 MiB object produced the same md5 on every run across both s3transfer versions (0.17.0 and 0.19.3),
+single and 8-way, which is evidence that the non-seekable in-order write path is not specific to the
+s3transfer version §2 was verified against.
+
+An earlier run on the shared analytics host (load average 36, boto3 1.44.18 / s3transfer 0.19.3) gave the same
+picture with noisier wall times: 8.6 s / 8.4 s / 8.9 s single, and 309 MiB against 829 MiB peak RSS at 8-way.
 
 ## 8. Scope cuts and follow-ups
 
@@ -785,10 +792,9 @@ Cut from 2.0.0:
     attempt it would still sleep 10-60 s before raising.
 12. After a CONFLICT `RuntimeError` from `_save_to_disk_unlocked`, `_last_known_content` is not updated, so the
     next save from the same writer can report the same conflict again. Behavior predates 2.0.0.
-13. The §7.4 benchmark was run on a heavily loaded host and with one 776 MiB object, not the 1 GiB and 10 GiB
-    objects originally planned. Memory is independent of object size (bounded per download by
-    `max_in_memory_download_chunks` × `multipart_chunksize`), so the RSS figures carry over; the wall times are
-    pessimistic. Re-run on a quiet consumer host before relying on the throughput numbers.
+13. The §7.4 benchmark covers 776 MiB and 60 GiB objects on an idle Batch instance. It does not cover a cold
+    `sync()` through the manifest itself (manifest parse, checkout symlinks, md5 backfill), only the download
+    path that changed.
 
 ## 9. Residual risks
 
@@ -807,11 +813,12 @@ Cut from 2.0.0:
 3. **Memory.** [Verified] The non-seekable path tags GETs `IN_MEMORY_DOWNLOAD_TAG` (`download.py:226-227`), bounded
    by `max_in_memory_download_chunks=10` × `multipart_chunksize` 8 MiB (`manager.py:57, 67, 273-275`).
    [Inferred] Up to about 80 MiB per cold download, so about 640 MiB at `max_workers=8`. [Verified] Measured
-   829 MiB peak RSS for 8 concurrent cold downloads, against 309 MiB on v1.3.0 (§7.4). Cap `max_workers` or
+   784 MiB peak RSS for 8 concurrent cold downloads, against 276 MiB on v1.3.0, and 187 MiB for a single
+   60 GiB object, against 141 MiB (§7.4) — the ceiling is per download, not per byte. Cap `max_workers` or
    `max_in_memory_download_chunks` where a shard's memory limit is near 1 GiB.
 4. **MD5 CPU.** Hashing runs on the single IO thread (ranged path) or the request thread (small path). It can cap
-   throughput on fast EFS. [Verified] At ~90 MiB/s it costs about 4% (§7.4); a link fast enough to outrun MD5
-   would show more.
+   throughput on fast EFS. [Verified] At 120-157 MiB/s it costs about 3% (§7.4); a link fast enough to outrun
+   MD5 would show more.
 5. **Orphaned `.dm-tmp-*`** after a crash, as large as the object. Not swept automatically.
 6. **NFS.** A stale attribute cache can cause a duplicate download (accepted). Replacing a file that another
    client holds open can leave `.nfsXXXX` files.
@@ -863,8 +870,8 @@ Cut from 2.0.0:
   boto3 version floor. Both link-target comparisons (the `exists()` branch and the creator path) now resolve
   symlinks on both sides, so a symlinked cache prefix no longer produces a false `FileMismatchError` for a
   same-target racer.
-- Why not A: the §7.4 figures come from one loaded host and a single 776 MiB object, not the planned 1 GiB and
-  10 GiB objects on a quiet consumer host. No code or test was run while writing this doc.
+- Why not A: §7.4 measures the download path in isolation, not a cold `sync()` end to end. No code or test was
+  run while writing this doc.
 
 ## Review history
 
